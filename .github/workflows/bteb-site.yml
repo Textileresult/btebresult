@@ -1,0 +1,227 @@
+name: BTEB site
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests gdown pdfplumber
+      - name: Build
+        shell: python
+        run: |
+          import re, sys, glob, html, json, os, time, requests, gdown, pdfplumber
+
+          PAGES = [
+              "https://bteb.gov.bd/pages/static-pages/691997b2933eb65569dde217",
+          ]
+
+          # ---------- 1. সব Textile লিংক খোঁজা ----------
+          all_links, links, seen_urls = [], [], set()
+          for P in PAGES:
+              r = requests.get(P, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+              r.raise_for_status()
+              for url, text in re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S):
+                  url = html.unescape(url)
+                  if "drive.google" not in url and "docs.google" not in url:
+                      continue
+                  title = " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
+                  ok = "textile" in title.lower()
+                  all_links.append({"title": title, "url": url, "included": ok})
+                  if ok and url not in seen_urls:
+                      seen_urls.add(url)
+                      links.append((title, url))
+
+          print("মোট ড্রাইভ লিংক:", len(all_links), "| Textile লিংক:", len(links))
+          for l in all_links:
+              print(("[নেওয়া]" if l["included"] else "[বাদ]"), l["title"])
+          if not links:
+              sys.exit("টেক্সটাইল রেজাল্টের লিংক পাওয়া যায়নি")
+
+          # ---------- 2. ডাউনলোড ----------
+          def fetch(url, out):
+              os.makedirs(out, exist_ok=True)
+              for attempt in range(3):
+                  try:
+                      if "/folders/" in url:
+                          gdown.download_folder(url=url, output=out, quiet=True, remaining_ok=True)
+                      else:
+                          gdown.download(url=url, output=out + "/", quiet=True, fuzzy=True)
+                      if glob.glob(out + "/**/*", recursive=True):
+                          return True
+                  except Exception as e:
+                      print("  আবার চেষ্টা", attempt + 1, str(e)[:120])
+                  time.sleep(15)
+              return False
+
+          records, raw, seen, failed_links = [], [], set(), []
+
+          def add(exam, src, roll, inst, dept, sem, status, gpa, subs):
+              key = (exam, src, roll, status, inst)
+              if key in seen:
+                  return
+              seen.add(key)
+              records.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
+                              "sem": sem, "status": status, "gpa": gpa, "subs": subs})
+
+          def parse(text, exam, src):
+              n0 = len(records)
+              for b in re.split(r"Institute:\s*\n", text)[1:]:
+                  inst = b.split("\n")[0].strip()
+                  m = re.search(r"in the (\w+) semester", b)
+                  sem = m.group(1) if m else ""
+                  idx = b.find("have failed")
+                  passed = (b[:idx] if idx >= 0 else b).split("The result is hereby")[0]
+                  failed = (b[idx:] if idx >= 0 else "").split("The result is hereby")[0]
+
+                  dept = ""
+                  for line in passed.split("\n"):
+                      s = line.strip()
+                      if re.match(r"^\d{2}-", s) and "(" not in s:
+                          dept = s
+                          continue
+                      for mm in re.finditer(r"\b(\d{6})\s*\(([^)]*)\)", line):
+                          val = mm.group(2)
+                          c = re.search(r"CGPA:\s*([\d.]+)", val)
+                          if c:
+                              g = c.group(1)
+                          else:
+                              n = re.search(r"\d\.\d+", val)
+                              g = n.group(0) if n else ""
+                          add(exam, src, mm.group(1), inst, dept, sem, "pass", g, [])
+
+                  def flush(dept, buf):
+                      ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
+                      for i, mm in enumerate(ms):
+                          end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
+                          subs = re.findall(r"\d{5}\[[TP]\]", buf[mm.start():end])
+                          add(exam, src, mm.group(1), inst, dept, sem, "fail", "", subs)
+
+                  dept, buf = "", ""
+                  for line in failed.split("\n"):
+                      s = line.strip()
+                      if re.match(r"^\d{2}-", s) and "(" not in s:
+                          flush(dept, buf)
+                          dept, buf = s, ""
+                      else:
+                          buf += " " + s
+                  flush(dept, buf)
+              return len(records) - n0
+
+          stats = []
+          for i, (title, url) in enumerate(links):
+              out = "pdf/%03d" % i
+              print("\n[%d/%d] %s" % (i + 1, len(links), title))
+              if not fetch(url, out):
+                  print("  ডাউনলোড ব্যর্থ")
+                  failed_links.append(title)
+                  continue
+              for f in sorted(glob.glob(out + "/**/*", recursive=True)):
+                  if not f.lower().endswith(".pdf"):
+                      continue
+                  src = os.path.basename(f)
+                  try:
+                      with pdfplumber.open(f) as pdf:
+                          pages = [(p.extract_text() or "") for p in pdf.pages]
+                  except Exception as e:
+                      print("  PDF পড়া যায়নি:", src)
+                      stats.append((title, src, -1))
+                      continue
+                  text = "\n".join(pages)
+                  n = parse(text, title, src)
+                  if n == 0:
+                      for pn, pt in enumerate(pages):
+                          if pt.strip():
+                              raw.append({"exam": title, "src": src, "page": pn + 1, "text": pt})
+                  stats.append((title, src, n))
+                  print("  ", src, "->", n, "রেকর্ড")
+
+          print("\n===== সারাংশ =====")
+          print("মোট রেকর্ড:", len(records))
+          print("ফাইল যেখানে প্যার্স হয়নি (raw টেক্সটে খোঁজা যাবে):", len([s for s in stats if s[2] == 0]))
+          print("পড়া যায়নি:", len([s for s in stats if s[2] < 0]))
+          print("ডাউনলোড ব্যর্থ লিংক:", failed_links)
+
+          os.makedirs("site", exist_ok=True)
+          with open("site/data.json", "w", encoding="utf-8") as fh:
+              json.dump({"records": records, "raw": raw, "links": all_links,
+                         "failed": failed_links,
+                         "updated": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())},
+                        fh, ensure_ascii=False)
+
+          PAGE_HTML = """<!doctype html>
+          <html lang="bn"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>BTEB Textile Result</title>
+          <style>
+          body{font-family:sans-serif;margin:0;padding:16px;background:#f5f6f8;color:#111}
+          h1{font-size:20px;margin:0 0 4px}
+          #t{font-size:13px;color:#555;margin-bottom:12px}
+          input{width:100%;box-sizing:border-box;padding:12px;font-size:18px;border:1px solid #bbb;border-radius:8px}
+          .c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
+          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}
+          .s{font-weight:bold}
+          small{color:#666;display:block;margin-top:4px}
+          pre{white-space:pre-wrap;font-size:12px;margin:6px 0 0}
+          </style></head><body>
+          <h1>BTEB টেক্সটাইল রেজাল্ট</h1>
+          <div id="t">লোড হচ্ছে...</div>
+          <input id="q" inputmode="numeric" placeholder="রোল নম্বর লিখুন">
+          <div id="o"></div>
+          <script>
+          var D={records:[],raw:[]};
+          function mk(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
+          fetch("data.json").then(function(r){return r.json()}).then(function(d){
+            D=d;document.getElementById("t").textContent="মোট "+d.records.length+" রেকর্ড | আপডেট: "+d.updated;
+          });
+          document.getElementById("q").addEventListener("input",function(e){
+            var v=e.target.value.trim(),o=document.getElementById("o");o.textContent="";
+            if(v.length<6)return;
+            var res=D.records.filter(function(x){return x.roll===v}),found=res.length>0;
+            res.forEach(function(x){
+              var c=mk("div","c "+x.status);
+              c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", "))));
+              c.appendChild(mk("div","",x.inst));
+              c.appendChild(mk("small","",x.dept+" | সেমিস্টার: "+x.sem));
+              c.appendChild(mk("small","",x.exam+" | "+x.src));
+              o.appendChild(c);
+            });
+            D.raw.forEach(function(x){
+              var i=x.text.indexOf(v);
+              if(i<0)return;found=true;
+              var c=mk("div","c raw");
+              c.appendChild(mk("div","s","সরাসরি PDF টেক্সটে পাওয়া গেছে"));
+              c.appendChild(mk("pre","",x.text.substring(Math.max(0,i-200),i+200)));
+              c.appendChild(mk("small","",x.exam+" | "+x.src+" | পৃষ্ঠা "+x.page));
+              o.appendChild(c);
+            });
+            if(!found)o.textContent="পাওয়া যায়নি";
+          });
+          </script></body></html>"""
+          with open("site/index.html", "w", encoding="utf-8") as fh:
+              fh.write(PAGE_HTML)
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
