@@ -2,21 +2,20 @@ name: BTEB site
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 3 * * *"
-
+    - cron: "0 */2 * * *"
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 350
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -25,43 +24,82 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests gdown pdfplumber
+      - name: Restore saved data (data branch)
+        run: |
+          git clone --depth 1 --branch data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" datarepo || true
+          mkdir -p datarepo/store
       - name: Build
+        id: build
         shell: python
         run: |
-          import re, sys, glob, html, json, os, time, requests, gdown, pdfplumber
+          import re, sys, glob, html, json, os, time, hashlib, shutil, requests, gdown, pdfplumber
 
+          START = time.time()
+          BUDGET = 300 * 60
+          RAW_BUDGET = 250 * 1024 * 1024
+          UA = {"User-Agent": "Mozilla/5.0"}
           PAGES = [
               "https://bteb.gov.bd/pages/static-pages/691997b2933eb65569dde217",
           ]
+          STORE = "datarepo/store"
+          FIRST = not os.path.isdir("datarepo/site")
+          os.makedirs(STORE, exist_ok=True)
 
-          # ---------- 1. সব Textile লিংক খোঁজা ----------
+          # ---------- 1. লিংক সংগ্রহ ----------
+          def cat_of(title):
+              t = title.lower()
+              tx = bool(re.search(r"textil|textit", t))
+              ag = bool(re.search(r"agricultur|fisher|livestock|livetock|forestry|animal health", t))
+              if tx and ag:
+                  return "Textile + Agriculture (Combined)"
+              if tx:
+                  return "Textile"
+              if "naval" in t:
+                  return "Engineering (Naval)"
+              if "army" in t:
+                  return "Engineering (Army)"
+              if "medical" in t:
+                  return "Medical Technology"
+              if re.search(r"technical education|tttc|board completion", t):
+                  return "Technical Education"
+              if ag:
+                  return "Agriculture, Fisheries, Livestock, Forestry"
+              if re.search(r"engineering|engg|tourism|marine", t):
+                  return "Engineering, Tourism, Marine Trade"
+              return "Other"
+
           all_links, links, seen_urls = [], [], set()
           for P in PAGES:
-              r = requests.get(P, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+              r = requests.get(P, timeout=60, headers=UA)
               r.raise_for_status()
               for url, text in re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S):
                   url = html.unescape(url)
-                  if "drive.google" not in url and "docs.google" not in url:
+                  if not re.search(r"drive\.google|docs\.google|oraclecloud|\.pdf", url, re.I):
                       continue
                   title = " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
-                  ok = "textile" in title.lower()
+                  ok = bool(re.search(r"diploma|certificate|result|examination|exam\b|tttc|cgpa|fisher|agricultur|textil", title, re.I))
                   all_links.append({"title": title, "url": url, "included": ok})
                   if ok and url not in seen_urls:
                       seen_urls.add(url)
-                      links.append((title, url))
+                      links.append((title, url, cat_of(title)))
 
-          print("মোট ড্রাইভ লিংক:", len(all_links), "| Textile লিংক:", len(links))
+          print("মোট লিংক:", len(all_links), "| নেওয়া:", len(links))
           for l in all_links:
-              print(("[নেওয়া]" if l["included"] else "[বাদ]"), l["title"])
+              print(("[নেওয়া]" if l["included"] else "[বাদ]"), l["title"][:110], "=>", cat_of(l["title"]) if l["included"] else "")
           if not links:
-              sys.exit("টেক্সটাইল রেজাল্টের লিংক পাওয়া যায়নি")
+              sys.exit("কোনো রেজাল্টের লিংক পাওয়া যায়নি")
 
-          # ---------- 2. ডাউনলোড ----------
+          # ---------- 2. ডাউনলোড ও প্যার্স ----------
           def fetch(url, out):
               os.makedirs(out, exist_ok=True)
               for attempt in range(3):
                   try:
-                      if "/folders/" in url:
+                      if re.search(r"\.pdf($|\?)", url, re.I) and "drive.google" not in url:
+                          rr = requests.get(url, timeout=180, headers=UA)
+                          rr.raise_for_status()
+                          with open(out + "/result.pdf", "wb") as fh:
+                              fh.write(rr.content)
+                      elif "/folders/" in url or "folderview" in url:
                           gdown.download_folder(url=url, output=out, quiet=True, remaining_ok=True)
                       else:
                           gdown.download(url=url, output=out + "/", quiet=True, fuzzy=True)
@@ -72,18 +110,15 @@ jobs:
                   time.sleep(15)
               return False
 
-          records, raw, seen, failed_links = [], [], set(), []
-
-          def add(exam, src, roll, inst, dept, sem, status, gpa, subs):
-              key = (exam, src, roll, status, inst)
-              if key in seen:
-                  return
-              seen.add(key)
-              records.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
-                              "sem": sem, "status": status, "gpa": gpa, "subs": subs})
-
-          def parse(text, exam, src):
-              n0 = len(records)
+          def parse(text, exam, src, recs, seen):
+              def add(roll, inst, dept, sem, status, gpa, subs):
+                  key = (roll, status, inst, src)
+                  if key in seen:
+                      return
+                  seen.add(key)
+                  recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
+                               "sem": sem, "status": status, "gpa": gpa, "subs": subs})
+              n0 = len(recs)
               for b in re.split(r"Institute:\s*\n", text)[1:]:
                   inst = b.split("\n")[0].strip()
                   m = re.search(r"in the (\w+) semester", b)
@@ -106,14 +141,14 @@ jobs:
                           else:
                               n = re.search(r"\d\.\d+", val)
                               g = n.group(0) if n else ""
-                          add(exam, src, mm.group(1), inst, dept, sem, "pass", g, [])
+                          add(mm.group(1), inst, dept, sem, "pass", g, [])
 
                   def flush(dept, buf):
                       ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
                       for i, mm in enumerate(ms):
                           end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
                           subs = re.findall(r"\d{5}\[[TP]\]", buf[mm.start():end])
-                          add(exam, src, mm.group(1), inst, dept, sem, "fail", "", subs)
+                          add(mm.group(1), inst, dept, sem, "fail", "", subs)
 
                   dept, buf = "", ""
                   for line in failed.split("\n"):
@@ -124,104 +159,210 @@ jobs:
                       else:
                           buf += " " + s
                   flush(dept, buf)
-              return len(records) - n0
+              return len(recs) - n0
 
-          stats = []
-          for i, (title, url) in enumerate(links):
-              out = "pdf/%03d" % i
-              print("\n[%d/%d] %s" % (i + 1, len(links), title))
+          def raw_snips(pages, exam, src, recs, seen):
+              for pn, pt in enumerate(pages):
+                  for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", pt):
+                      key = (m.group(1), "raw", "", src)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      snip = " ".join(pt[max(0, m.start() - 70): m.end() + 70].split())
+                      recs.append({"exam": exam, "src": src, "roll": m.group(1), "status": "raw",
+                                   "snip": snip, "page": pn + 1})
+
+          def process(title, url, cat):
+              out = "pdf/tmp"
+              shutil.rmtree(out, ignore_errors=True)
               if not fetch(url, out):
-                  print("  ডাউনলোড ব্যর্থ")
-                  failed_links.append(title)
-                  continue
+                  return None
+              recs, unread, seen = [], [], set()
               for f in sorted(glob.glob(out + "/**/*", recursive=True)):
                   if not f.lower().endswith(".pdf"):
                       continue
                   src = os.path.basename(f)
                   try:
                       with pdfplumber.open(f) as pdf:
-                          pages = [(p.extract_text() or "") for p in pdf.pages]
-                  except Exception as e:
+                          pages = []
+                          for p in pdf.pages:
+                              pages.append(p.extract_text() or "")
+                              p.flush_cache()
+                  except Exception:
                       print("  PDF পড়া যায়নি:", src)
-                      stats.append((title, src, -1))
+                      unread.append(src)
                       continue
-                  text = "\n".join(pages)
-                  n = parse(text, title, src)
+                  n = parse("\n".join(pages), title, src, recs, seen)
                   if n == 0:
-                      for pn, pt in enumerate(pages):
-                          if pt.strip():
-                              raw.append({"exam": title, "src": src, "page": pn + 1, "text": pt})
-                  stats.append((title, src, n))
-                  print("  ", src, "->", n, "রেকর্ড")
+                      raw_snips(pages, title, src, recs, seen)
+                  print("  ", src, "->", n, "রেকর্ড (০ হলে raw)")
+              shutil.rmtree(out, ignore_errors=True)
+              return {"title": title, "cat": cat, "records": recs, "unread": unread}
 
-          print("\n===== সারাংশ =====")
-          print("মোট রেকর্ড:", len(records))
-          print("ফাইল যেখানে প্যার্স হয়নি (raw টেক্সটে খোঁজা যাবে):", len([s for s in stats if s[2] == 0]))
-          print("পড়া যায়নি:", len([s for s in stats if s[2] < 0]))
-          print("ডাউনলোড ব্যর্থ লিংক:", failed_links)
+          failed_links, pending = [], 0
+          for i, (title, url, cat) in enumerate(links):
+              sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
+              if os.path.exists(sp):
+                  continue
+              if time.time() - START > BUDGET:
+                  pending += 1
+                  continue
+              print("\n[%d/%d] %s => %s" % (i + 1, len(links), title[:100], cat))
+              res = process(title, url, cat)
+              if res is None:
+                  print("  ডাউনলোড ব্যর্থ")
+                  failed_links.append(title)
+                  continue
+              with open(sp, "w", encoding="utf-8") as fh:
+                  json.dump(res, fh, ensure_ascii=False)
 
-          os.makedirs("site", exist_ok=True)
-          with open("site/data.json", "w", encoding="utf-8") as fh:
-              json.dump({"records": records, "raw": raw, "links": all_links,
-                         "failed": failed_links,
+          # ---------- 3. সাইট বানানো ----------
+          shutil.rmtree("site", ignore_errors=True)
+          os.makedirs("site/d", exist_ok=True)
+          cats = {}
+          unread_all = []
+          raw_bytes = 0
+          for title, url, cat in links:
+              sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
+              if not os.path.exists(sp):
+                  continue
+              with open(sp, encoding="utf-8") as fh:
+                  d = json.load(fh)
+              c = cats.setdefault(cat, {"shards": {}, "count": 0, "raw": 0, "exams": 0})
+              c["exams"] += 1
+              unread_all += d["unread"]
+              for rec in d["records"]:
+                  if rec["status"] == "raw":
+                      sz = len(rec["snip"]) + 120
+                      if raw_bytes + sz > RAW_BUDGET:
+                          continue
+                      raw_bytes += sz
+                      c["raw"] += 1
+                  c["shards"].setdefault(rec["roll"][:3], []).append(rec)
+                  c["count"] += 1
+
+          techs, total = [], 0
+          for cat, c in sorted(cats.items()):
+              slug = re.sub(r"[^a-z0-9]+", "-", cat.lower()).strip("-") or "other"
+              base = "site/d/" + slug
+              os.makedirs(base, exist_ok=True)
+              for p, arr in c["shards"].items():
+                  with open("%s/%s.json" % (base, p), "w", encoding="utf-8") as fh:
+                      json.dump(arr, fh, ensure_ascii=False)
+              total += c["count"]
+              techs.append({"slug": slug, "name": cat, "count": c["count"], "exams": c["exams"],
+                            "prefixes": sorted(c["shards"].keys())})
+              print("বিভাগ:", cat, "| রেকর্ড:", c["count"], "| তার মধ্যে raw:", c["raw"], "| লিংক:", c["exams"])
+
+          with open("site/techs.json", "w", encoding="utf-8") as fh:
+              json.dump({"techs": techs, "total": total, "pending": pending, "failed": failed_links,
                          "updated": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())},
                         fh, ensure_ascii=False)
 
-          PAGE_HTML = """<!doctype html>
+          print("\n===== সারাংশ =====")
+          print("মোট রেকর্ড:", total)
+          print("এই রানে বাকি (সময় শেষ):", pending)
+          print("ডাউনলোড ব্যর্থ:", failed_links)
+          print("পড়া যায়নি PDF:", unread_all)
+
+          PAGE_HTML = r'''<!doctype html>
           <html lang="bn"><head><meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>BTEB Textile Result</title>
+          <title>BTEB Diploma Result</title>
           <style>
           body{font-family:sans-serif;margin:0;padding:16px;background:#f5f6f8;color:#111}
           h1{font-size:20px;margin:0 0 4px}
           #t{font-size:13px;color:#555;margin-bottom:12px}
-          input{width:100%;box-sizing:border-box;padding:12px;font-size:18px;border:1px solid #bbb;border-radius:8px}
+          select,input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;border:1px solid #bbb;border-radius:8px;margin-bottom:8px;background:#fff}
           .c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
           .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}
           .s{font-weight:bold}
           small{color:#666;display:block;margin-top:4px}
           pre{white-space:pre-wrap;font-size:12px;margin:6px 0 0}
           </style></head><body>
-          <h1>BTEB টেক্সটাইল রেজাল্ট</h1>
+          <h1>BTEB ডিপ্লোমা রেজাল্ট</h1>
           <div id="t">লোড হচ্ছে...</div>
-          <input id="q" inputmode="numeric" placeholder="রোল নম্বর লিখুন">
+          <select id="s"><option value="all">সব বিভাগ</option></select>
+          <input id="q" inputmode="numeric" maxlength="6" placeholder="৬ ডিজিটের রোল নম্বর লিখুন">
           <div id="o"></div>
           <script>
-          var D={records:[],raw:[]};
+          var T={techs:[]},C={};
           function mk(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-          fetch("data.json").then(function(r){return r.json()}).then(function(d){
-            D=d;document.getElementById("t").textContent="মোট "+d.records.length+" রেকর্ড | আপডেট: "+d.updated;
+          function load(p){if(!C[p]){C[p]=fetch(p).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}return C[p]}
+          var S=document.getElementById("s"),Q=document.getElementById("q"),O=document.getElementById("o");
+          fetch("techs.json").then(function(r){return r.json()}).then(function(d){
+            T=d;
+            d.techs.forEach(function(t){var op=mk("option","",t.name+" ("+t.count+")");op.value=t.slug;S.appendChild(op)});
+            var m="মোট "+d.total+" রেকর্ড | আপডেট: "+d.updated;
+            if(d.pending>0)m+=" | "+d.pending+"টি ফোল্ডার বাকি, পরের রানে আসবে";
+            if(d.failed&&d.failed.length)m+=" | "+d.failed.length+"টি ডাউনলোড ব্যর্থ";
+            document.getElementById("t").textContent=m;
           });
-          document.getElementById("q").addEventListener("input",function(e){
-            var v=e.target.value.trim(),o=document.getElementById("o");o.textContent="";
-            if(v.length<6)return;
-            var res=D.records.filter(function(x){return x.roll===v}),found=res.length>0;
-            res.forEach(function(x){
-              var c=mk("div","c "+x.status);
-              c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", "))));
-              c.appendChild(mk("div","",x.inst));
-              c.appendChild(mk("small","",x.dept+" | সেমিস্টার: "+x.sem));
-              c.appendChild(mk("small","",x.exam+" | "+x.src));
-              o.appendChild(c);
+          function search(){
+            var v=Q.value.trim();O.textContent="";
+            if(!/^\d{6}$/.test(v))return;
+            O.textContent="খুঁজছি...";
+            var sel=S.value,p=v.slice(0,3),jobs=[];
+            T.techs.filter(function(t){return sel==="all"||t.slug===sel}).forEach(function(t){
+              if(t.prefixes.indexOf(p)>=0)jobs.push(load("d/"+t.slug+"/"+p+".json").then(function(a){return {t:t,recs:a||[]}}));
             });
-            D.raw.forEach(function(x){
-              var i=x.text.indexOf(v);
-              if(i<0)return;found=true;
-              var c=mk("div","c raw");
-              c.appendChild(mk("div","s","সরাসরি PDF টেক্সটে পাওয়া গেছে"));
-              c.appendChild(mk("pre","",x.text.substring(Math.max(0,i-200),i+200)));
-              c.appendChild(mk("small","",x.exam+" | "+x.src+" | পৃষ্ঠা "+x.page));
-              o.appendChild(c);
+            Promise.all(jobs).then(function(rs){
+              if(Q.value.trim()!==v)return;
+              O.textContent="";var found=false;
+              rs.forEach(function(r){
+                r.recs.forEach(function(x){
+                  if(x.roll!==v)return;found=true;
+                  var c;
+                  if(x.status==="raw"){
+                    c=mk("div","c raw");
+                    c.appendChild(mk("div","s","PDF-এর লেখা থেকে পাওয়া ("+r.t.name+")"));
+                    c.appendChild(mk("pre","",x.snip));
+                    c.appendChild(mk("small","",x.exam+" | "+x.src+" | পৃষ্ঠা "+x.page));
+                  }else{
+                    c=mk("div","c "+x.status);
+                    c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", "))));
+                    c.appendChild(mk("div","",x.inst));
+                    c.appendChild(mk("small","",r.t.name+" | "+x.dept+" | সেমিস্টার: "+x.sem));
+                    c.appendChild(mk("small","",x.exam+" | "+x.src));
+                  }
+                  O.appendChild(c);
+                });
+              });
+              if(!found)O.textContent="পাওয়া যায়নি";
             });
-            if(!found)o.textContent="পাওয়া যায়নি";
-          });
-          </script></body></html>"""
+          }
+          Q.addEventListener("input",search);
+          S.addEventListener("change",search);
+          </script></body></html>'''
           with open("site/index.html", "w", encoding="utf-8") as fh:
               fh.write(PAGE_HTML)
 
+          deploy = (pending == 0) or FIRST
+          print("সাইট deploy হবে:", deploy)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("deploy=%s\n" % ("true" if deploy else "false"))
+
+      - name: Save data to data branch
+        if: always()
+        run: |
+          cd datarepo
+          rm -rf .git site
+          if [ -d ../site ] && [ "$(du -sm ../site | cut -f1)" -lt 500 ]; then cp -r ../site site; fi
+          git init -q
+          git config user.name "bteb-bot"
+          git config user.email "bteb-bot@users.noreply.github.com"
+          git checkout -q -b data
+          git add -A
+          git commit -q -m "data $(date -u +%Y-%m-%d_%H:%M)"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push -q -f origin data
+          du -sh . || true
       - uses: actions/configure-pages@v5
+        if: steps.build.outputs.deploy == 'true'
       - uses: actions/upload-pages-artifact@v3
+        if: steps.build.outputs.deploy == 'true'
         with:
           path: site
       - id: deployment
+        if: steps.build.outputs.deploy == 'true'
         uses: actions/deploy-pages@v4
