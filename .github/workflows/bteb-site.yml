@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 */2 * * *"
+
 permissions:
   contents: write
   pages: write
@@ -23,25 +24,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests gdown pdfplumber
+      - run: pip install requests gdown pdfplumber pytesseract
+      - name: Install OCR (for scanned PDFs)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr || true
       - name: Restore saved data (data branch)
         run: |
           git clone --depth 1 --branch data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" datarepo || true
-          mkdir -p datarepo/store
+          mkdir -p datarepo
       - name: Build
         id: build
         shell: python
         run: |
-          import re, sys, glob, html, json, os, time, hashlib, shutil, requests, gdown, pdfplumber
+          import re, sys, glob, html, json, os, time, hashlib, shutil, inspect, requests, gdown, pdfplumber
 
           START = time.time()
           BUDGET = 300 * 60
+          MAXTRIES = 4
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
           PAGES = [
               "https://bteb.gov.bd/pages/static-pages/691997b2933eb65569dde217",
           ]
-          STORE = "datarepo/store"
+          # parser/OCR বদলালে এই নাম বদলান (store4...) - তখন সব নতুন করে প্রসেস হবে
+          STORE_NAME = "store3"
+          for old in glob.glob("datarepo/store*"):
+              if os.path.basename(old) != STORE_NAME:
+                  shutil.rmtree(old, ignore_errors=True)
+          STORE = "datarepo/" + STORE_NAME
           FIRST = not os.path.isdir("datarepo/site")
           os.makedirs(STORE, exist_ok=True)
 
@@ -68,7 +77,9 @@ jobs:
                   return "Engineering, Tourism, Marine Trade"
               return "Other"
 
-          all_links, links, seen_urls = [], [], set()
+          # একই লিংকের শিরোনাম পেজে একাধিক টুকরোয় ভাঙা থাকতে পারে (যেমন "D" + "iploma in ...")
+          # তাই একই URL-এর সব টুকরো জোড়া লাগানো হয়
+          order, parts, all_links = [], {}, []
           for P in PAGES:
               r = requests.get(P, timeout=60, headers=UA)
               r.raise_for_status()
@@ -77,21 +88,38 @@ jobs:
                   if not re.search(r"drive\.google|docs\.google|oraclecloud|\.pdf", url, re.I):
                       continue
                   title = " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
-                  ok = bool(re.search(r"diploma|certificate|result|examination|exam\b|tttc|cgpa|fisher|agricultur|textil", title, re.I))
-                  all_links.append({"title": title, "url": url, "included": ok})
-                  if ok and url not in seen_urls:
-                      seen_urls.add(url)
-                      links.append((title, url, cat_of(title)))
+                  all_links.append({"title": title, "url": url})
+                  if url not in parts:
+                      parts[url] = []
+                      order.append(url)
+                  if title and title not in parts[url]:
+                      parts[url].append(title)
 
-          print("মোট লিংক:", len(all_links), "| নেওয়া:", len(links))
-          for l in all_links:
-              print(("[নেওয়া]" if l["included"] else "[বাদ]"), l["title"][:110], "=>", cat_of(l["title"]) if l["included"] else "")
+          links, skipped = [], []
+          for url in order:
+              t_ = " ".join(parts[url])
+              t_ = re.sub(r"\bD iploma", "Diploma", t_)
+              t_ = re.sub(r"\s+([,)])", r"\1", t_)
+              if not t_:
+                  t_ = url.split("/")[-1][:80] or url[:80]
+              if not re.search(r"[A-Za-z]", t_):
+                  # শুধু বাংলা শিরোনামের লিংক (ফোকাল পয়েন্ট, সিটিজেন চার্টার ইত্যাদি) রেজাল্ট নয়, বাদ - রিপোর্টে দেখানো হয়
+                  skipped.append((t_, url))
+                  continue
+              links.append((t_, url, cat_of(t_)))
+
+          print("মোট লিংক ট্যাগ:", len(all_links), "| আলাদা লিংক:", len(links))
+          for t_, u_ in skipped:
+              print("[বাদ - রেজাল্ট নয়]", t_[:110])
+          for t_, u_, c_ in links:
+              print("[নেওয়া]", t_[:110], "=>", c_)
           if not links:
               sys.exit("কোনো রেজাল্টের লিংক পাওয়া যায়নি")
 
           # ---------- 2. ডাউনলোড ও প্যার্স ----------
           def fetch(url, out):
               os.makedirs(out, exist_ok=True)
+              expected = None
               for attempt in range(3):
                   try:
                       if re.search(r"\.pdf($|\?)", url, re.I) and "drive.google" not in url:
@@ -100,15 +128,25 @@ jobs:
                           with open(out + "/result.pdf", "wb") as fh:
                               fh.write(rr.content)
                       elif "/folders/" in url or "folderview" in url:
-                          gdown.download_folder(url=url, output=out, quiet=True, remaining_ok=True)
+                          params = inspect.signature(gdown.download_folder).parameters
+                          kw = {}
+                          if "remaining_ok" in params:
+                              kw["remaining_ok"] = True
+                          if "skip_download" in params and expected is None:
+                              try:
+                                  lst = gdown.download_folder(url=url, quiet=True, skip_download=True, **kw)
+                                  expected = len(lst) if lst else None
+                              except Exception as e:
+                                  print("  ফাইল তালিকা পাওয়া যায়নি:", str(e)[:100])
+                          gdown.download_folder(url=url, output=out, quiet=True, **kw)
                       else:
                           gdown.download(url=url, output=out + "/", quiet=True, fuzzy=True)
                       if glob.glob(out + "/**/*", recursive=True):
-                          return True
+                          return True, expected
                   except Exception as e:
                       print("  আবার চেষ্টা", attempt + 1, str(e)[:120])
                   time.sleep(15)
-              return False
+              return False, expected
 
           def parse(text, exam, src, recs, seen):
               def add(roll, inst, dept, sem, status, gpa, subs):
@@ -161,9 +199,12 @@ jobs:
                   flush(dept, buf)
               return len(recs) - n0
 
-          def raw_snips(pages, exam, src, recs, seen):
+          def raw_snips(pages, exam, src, recs, seen, skip):
+              # parse যে রোল ধরেনি, সেগুলোও raw হিসেবে রাখা হয় - যাতে কিছু বাদ না পড়ে
               for pn, pt in enumerate(pages):
                   for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", pt):
+                      if m.group(1) in skip:
+                          continue
                       key = (m.group(1), "raw", "", src)
                       if key in seen:
                           continue
@@ -172,16 +213,71 @@ jobs:
                       recs.append({"exam": exam, "src": src, "roll": m.group(1), "status": "raw",
                                    "snip": snip, "page": pn + 1})
 
-          def process(title, url, cat):
+          def ocr_pages(f, key, need):
+              # শুধু লেখাহীন পাতা OCR হয়; প্রতিটি পাতার ফল cache থাকে, তাই সময় শেষ হলে পরের রানে বাকিটা থেকে চলে
+              cp = STORE + "/ocr_%s.json" % key
+              cache = {}
+              if os.path.exists(cp):
+                  try:
+                      with open(cp, encoding="utf-8") as fh:
+                          cache = {int(k): v for k, v in json.load(fh).items()}
+                  except Exception:
+                      cache = {}
+
+              def save():
+                  with open(cp, "w", encoding="utf-8") as fh:
+                      json.dump(cache, fh, ensure_ascii=False)
+
+              complete, since = True, 0
+              try:
+                  import pytesseract
+                  with pdfplumber.open(f) as pdf:
+                      for i in need:
+                          if i in cache:
+                              continue
+                          if time.time() - START > BUDGET:
+                              complete = False
+                              break
+                          try:
+                              img = pdf.pages[i].to_image(resolution=200).original
+                              cache[i] = pytesseract.image_to_string(img, lang="eng", config="--psm 6")
+                              pdf.pages[i].flush_cache()
+                          except Exception as e:
+                              print("  OCR পাতা ব্যর্থ:", i + 1, str(e)[:100])
+                              complete = False
+                              continue
+                          since += 1
+                          if since % 20 == 0:
+                              save()
+              except Exception as e:
+                  print("  OCR চালানো যায়নি:", str(e)[:100])
+                  complete = False
+              save()
+              return {i: cache[i] for i in need if i in cache}, complete
+
+          def process(title, url, cat, tries):
               out = "pdf/tmp"
               shutil.rmtree(out, ignore_errors=True)
-              if not fetch(url, out):
+              ok, expected = fetch(url, out)
+              if not ok:
                   return None
-              recs, unread, seen = [], [], set()
-              for f in sorted(glob.glob(out + "/**/*", recursive=True)):
-                  if not f.lower().endswith(".pdf"):
-                      continue
-                  src = os.path.basename(f)
+              recs, unread, scanned, stats, seen, problems = [], [], [], [], set(), []
+              allf = [f for f in glob.glob(out + "/**/*", recursive=True) if os.path.isfile(f)]
+              pdfs = [f for f in sorted(allf) if f.lower().endswith(".pdf")]
+              nonpdf = [os.path.basename(f) for f in allf if not f.lower().endswith(".pdf")]
+              folder = "/folders/" in url or "folderview" in url
+              partial = expected is not None and len(allf) < expected
+              if expected is not None:
+                  print("   ফোল্ডারে ফাইল: পাওয়া", len(allf), "/ থাকার কথা", expected)
+              if partial:
+                  problems.append(["", "ফোল্ডার অসম্পূর্ণ: %d/%d ফাইল নামানো গেছে" % (len(allf), expected), "w"])
+              if folder and len(allf) >= 50:
+                  problems.append(["", "গুগল ড্রাইভ ফোল্ডারে ৫০ ফাইলের সীমা আছে, বাকি ফাইল থাকতে পারে - ম্যানুয়ালি মিলিয়ে দেখুন", "w"])
+              for nm in nonpdf[:30]:
+                  problems.append([nm, "PDF নয়, পড়া হয়নি - ম্যানুয়ালি দেখুন", "w"])
+              ocr_incomplete = False
+              for f in pdfs:
+                  src = os.path.relpath(f, out)
                   try:
                       with pdfplumber.open(f) as pdf:
                           pages = []
@@ -191,36 +287,84 @@ jobs:
                   except Exception:
                       print("  PDF পড়া যায়নি:", src)
                       unread.append(src)
+                      problems.append([src, "PDF খোলা যায়নি", "w"])
                       continue
+                  need = [i for i, t in enumerate(pages) if len(t.strip()) < 20]
+                  ocr_done = False
+                  if need:
+                      print("   লেখাহীন পাতা %d/%d, OCR চলছে: %s" % (len(need), len(pages), src))
+                      key = hashlib.md5((url + "|" + src + "|" + str(os.path.getsize(f))).encode()).hexdigest()
+                      got, complete = ocr_pages(f, key, need)
+                      for i, t in got.items():
+                          pages[i] = t
+                      ocr_done = True
+                      if len(need) == len(pages):
+                          scanned.append(src)
+                      if not complete:
+                          ocr_incomplete = True
+                          problems.append([src, "OCR অসম্পূর্ণ: %d/%d পাতা হয়েছে, পরের রানে বাকিটা চলবে" % (len(got), len(need)), "w"])
+                      else:
+                          problems.append([src, "%d পাতা OCR করা, রোল/ফল ভুল থাকতে পারে" % len(need), "i"])
+                  b0 = len(recs)
                   n = parse("\n".join(pages), title, src, recs, seen)
-                  if n == 0:
-                      raw_snips(pages, title, src, recs, seen)
-                  print("  ", src, "->", n, "রেকর্ড (০ হলে raw)")
+                  found = set(r["roll"] for r in recs[b0:])
+                  b1 = len(recs)
+                  raw_snips(pages, title, src, recs, seen, found)
+                  nraw = len(recs) - b1
+                  if ocr_done:
+                      for r in recs[b0:]:
+                          r["ocr"] = True
+                  if n == 0 and nraw == 0:
+                      problems.append([src, "কোনো রোল পাওয়া যায়নি", "w"])
+                  elif n == 0:
+                      problems.append([src, "ফরম্যাট মেলেনি, পাস/ফেল বোঝা যায়নি, শুধু raw লেখা (%d)" % nraw, "w"])
+                  stats.append([src, n, nraw])
+                  print("  ", src, "->", n, "রেকর্ড | raw:", nraw)
               shutil.rmtree(out, ignore_errors=True)
-              return {"title": title, "cat": cat, "records": recs, "unread": unread}
+              retry = bool(partial or unread or ocr_incomplete)
+              return {"title": title, "cat": cat, "url": url, "records": recs, "unread": unread,
+                      "scanned": scanned, "stats": stats, "pdfs": len(pdfs), "files": len(allf),
+                      "expected": expected, "problems": problems, "retry": retry, "tries": tries}
 
-          failed_links, pending = [], 0
+          failed_links, failed_urls, pending = [], set(), 0
           for i, (title, url, cat) in enumerate(links):
               sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
+              rm = sp[:-5] + ".retry"
+              tries = 0
               if os.path.exists(sp):
-                  continue
+                  if not os.path.exists(rm):
+                      continue
+                  try:
+                      tries = int(open(rm).read().strip() or 1)
+                  except Exception:
+                      tries = 1
+                  if tries >= MAXTRIES:
+                      continue
               if time.time() - START > BUDGET:
                   pending += 1
                   continue
               print("\n[%d/%d] %s => %s" % (i + 1, len(links), title[:100], cat))
-              res = process(title, url, cat)
+              res = process(title, url, cat, tries + 1)
               if res is None:
                   print("  ডাউনলোড ব্যর্থ")
                   failed_links.append(title)
+                  failed_urls.add(url)
                   continue
               with open(sp, "w", encoding="utf-8") as fh:
                   json.dump(res, fh, ensure_ascii=False)
+              if res["retry"]:
+                  with open(rm, "w") as fh:
+                      fh.write(str(tries + 1))
+              elif os.path.exists(rm):
+                  os.remove(rm)
 
           # ---------- 3. সাইট বানানো ----------
           shutil.rmtree("site", ignore_errors=True)
           os.makedirs("site/d", exist_ok=True)
           cats = {}
           unread_all = []
+          rows = []
+          raw_skipped = 0
           raw_bytes = 0
           for title, url, cat in links:
               sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
@@ -231,15 +375,46 @@ jobs:
               c = cats.setdefault(cat, {"shards": {}, "count": 0, "raw": 0, "exams": 0})
               c["exams"] += 1
               unread_all += d["unread"]
+              rows.append((title, url, cat, d))
               for rec in d["records"]:
                   if rec["status"] == "raw":
                       sz = len(rec["snip"]) + 120
                       if raw_bytes + sz > RAW_BUDGET:
+                          raw_skipped += 1
                           continue
                       raw_bytes += sz
                       c["raw"] += 1
                   c["shards"].setdefault(rec["roll"][:3], []).append(rec)
                   c["count"] += 1
+
+          # ---------- রিপোর্ট (ম্যানুয়ালি দেখার তালিকা সহ) ----------
+          E = html.escape
+          stored = set(u for _, u, _, _ in rows)
+          cards, manual = [], []
+          for title, url, cat, d in rows:
+              st = d.get("stats", [])
+              parsed = sum(1 for x in st if x[1] > 0)
+              rawsum = sum(x[2] for x in st)
+              probs = d.get("problems", [])
+              warns = [p for p in probs if p[2] == "w"]
+              infos = [p for p in probs if p[2] != "w"]
+              if d.get("retry") and d.get("tries", 0) >= MAXTRIES:
+                  warns.append(["", "%d বার চেষ্টা করেও পুরো হয়নি - ম্যানুয়ালি দেখুন" % MAXTRIES, "w"])
+              for p in warns:
+                  manual.append('<div class="c w"><b>%s</b><br>ফাইল: %s<br><span class="f">%s</span><br><a href="%s">মূল লিংক</a></div>' % (
+                      E(title), E(p[0] or "(পুরো লিংক)"), E(p[1]), E(url)))
+              flags = ["%s: %s" % (p[0], p[1]) if p[0] else p[1] for p in warns + infos]
+              cls = "w" if warns else "g"
+              cards.append('<div class="c %s"><b>%s</b><br><small>%s</small><br>PDF: %s | পার্স হয়েছে: %d | raw: %d | রেকর্ড: %d<br>%s<br><a href="%s">মূল লিংক</a></div>' % (
+                  cls, E(title), E(cat), d.get("pdfs", "?"), parsed, rawsum, len(d["records"]),
+                  ("<span class='f'>" + "<br>".join(E(x) for x in flags) + "</span>") if flags else "সব ঠিক", E(url)))
+          for title, url, cat in links:
+              if url not in stored:
+                  if url in failed_urls:
+                      manual.append('<div class="c b"><b>%s</b><br><span class="f">ডাউনলোড ব্যর্থ (পরের রানে আবার চেষ্টা হবে) - দরকারে ম্যানুয়ালি দেখুন</span><br><a href="%s">মূল লিংক</a></div>' % (E(title), E(url)))
+                  cards.append('<div class="c b"><b>%s</b><br><small>%s</small><br><span class="f">এখনো নেওয়া হয়নি (%s)</span><br><a href="%s">মূল লিংক</a></div>' % (
+                      E(title), E(cat), "ডাউনলোড ব্যর্থ" if url in failed_urls else "সময় শেষ, পরের রানে আসবে", E(url)))
+          cards.sort(key=lambda x: 0 if 'class="c g"' not in x else 1)
 
           techs, total = [], 0
           for cat, c in sorted(cats.items()):
@@ -255,7 +430,8 @@ jobs:
               print("বিভাগ:", cat, "| রেকর্ড:", c["count"], "| তার মধ্যে raw:", c["raw"], "| লিংক:", c["exams"])
 
           with open("site/techs.json", "w", encoding="utf-8") as fh:
-              json.dump({"techs": techs, "total": total, "pending": pending, "failed": failed_links,
+              json.dump({"techs": techs, "total": total, "pending": pending, "failed": failed_links, "raw_skipped": raw_skipped,
+                         "problems": len(manual),
                          "updated": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())},
                         fh, ensure_ascii=False)
 
@@ -264,6 +440,23 @@ jobs:
           print("এই রানে বাকি (সময় শেষ):", pending)
           print("ডাউনলোড ব্যর্থ:", failed_links)
           print("পড়া যায়নি PDF:", unread_all)
+          print("ম্যানুয়ালি দেখার আইটেম:", len(manual))
+
+          rep_html = ('<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+                      '<title>সংগ্রহ রিপোর্ট</title><style>body{font-family:sans-serif;margin:0;padding:16px;background:#f5f6f8}'
+                      '.c{background:#fff;border-radius:8px;padding:10px;margin-top:8px;border-left:5px solid #1a9a3c;font-size:14px}'
+                      '.w{border-color:#e90}.b{border-color:#d33}.f{color:#b45500}small{color:#666}</style></head><body>'
+                      '<h2>সংগ্রহ রিপোর্ট</h2><p>BTEB পেজে মোট লিংক: %d | নেওয়া হয়েছে: %d | ম্যানুয়ালি দেখার আইটেম: %d | raw সীমার জন্য বাদ পড়া রোল: %d</p>'
+                      '<p><a href="index.html">← সার্চে ফিরুন</a></p>'
+                      '<h3>ম্যানুয়ালি দেখতে হবে (%d)</h3>%s'
+                      '<h3>সব লিংকের অবস্থা</h3>%s'
+                      '<h3>বাদ দেওয়া লিংক (শুধু বাংলা শিরোনাম, রেজাল্ট নয় মনে হয়েছে) (%d)</h3>%s</body></html>') % (
+                  len(links), len(rows), len(manual), raw_skipped, len(manual),
+                  "".join(manual) or "<p>কিছু নেই, সব ঠিক আছে।</p>", "".join(cards),
+                  len(skipped), "".join('<div class="c"><b>%s</b><br><a href="%s">লিংক</a></div>' % (E(a), E(b)) for a, b in skipped))
+          with open("site/report.html", "w", encoding="utf-8") as fh:
+              fh.write(rep_html)
+          print("রিপোর্টে ম্যানুয়াল আইটেম:", len(manual), "| raw সীমায় বাদ:", raw_skipped)
 
           PAGE_HTML = r'''<!doctype html>
           <html lang="bn"><head><meta charset="utf-8">
@@ -278,6 +471,7 @@ jobs:
           .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}
           .s{font-weight:bold}
           small{color:#666;display:block;margin-top:4px}
+          .ocr{color:#b45500}
           pre{white-space:pre-wrap;font-size:12px;margin:6px 0 0}
           </style></head><body>
           <h1>BTEB ডিপ্লোমা রেজাল্ট</h1>
@@ -285,9 +479,11 @@ jobs:
           <select id="s"><option value="all">সব বিভাগ</option></select>
           <input id="q" inputmode="numeric" maxlength="6" placeholder="৬ ডিজিটের রোল নম্বর লিখুন">
           <div id="o"></div>
+          <p style="margin-top:24px"><a href="report.html">সংগ্রহ রিপোর্ট (কী কী নেওয়া হয়েছে, কোনটা ম্যানুয়ালি দেখতে হবে)</a></p>
           <script>
           var T={techs:[]},C={};
           function mk(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
+          function bn(s){return s.replace(/[০-৯]/g,function(d){return "০১২৩৪৫৬৭৮৯".indexOf(d)})}
           function load(p){if(!C[p]){C[p]=fetch(p).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}return C[p]}
           var S=document.getElementById("s"),Q=document.getElementById("q"),O=document.getElementById("o");
           fetch("techs.json").then(function(r){return r.json()}).then(function(d){
@@ -296,10 +492,11 @@ jobs:
             var m="মোট "+d.total+" রেকর্ড | আপডেট: "+d.updated;
             if(d.pending>0)m+=" | "+d.pending+"টি ফোল্ডার বাকি, পরের রানে আসবে";
             if(d.failed&&d.failed.length)m+=" | "+d.failed.length+"টি ডাউনলোড ব্যর্থ";
+            if(d.problems>0)m+=" | "+d.problems+"টি আইটেম ম্যানুয়ালি দেখতে হবে";
             document.getElementById("t").textContent=m;
           });
           function search(){
-            var v=Q.value.trim();O.textContent="";
+            var v=bn(Q.value.trim());O.textContent="";
             if(!/^\d{6}$/.test(v))return;
             O.textContent="খুঁজছি...";
             var sel=S.value,p=v.slice(0,3),jobs=[];
@@ -307,7 +504,7 @@ jobs:
               if(t.prefixes.indexOf(p)>=0)jobs.push(load("d/"+t.slug+"/"+p+".json").then(function(a){return {t:t,recs:a||[]}}));
             });
             Promise.all(jobs).then(function(rs){
-              if(Q.value.trim()!==v)return;
+              if(bn(Q.value.trim())!==v)return;
               O.textContent="";var found=false;
               rs.forEach(function(r){
                 r.recs.forEach(function(x){
@@ -325,10 +522,18 @@ jobs:
                     c.appendChild(mk("small","",r.t.name+" | "+x.dept+" | সেমিস্টার: "+x.sem));
                     c.appendChild(mk("small","",x.exam+" | "+x.src));
                   }
+                  if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
                   O.appendChild(c);
                 });
               });
-              if(!found)O.textContent="পাওয়া যায়নি";
+              if(!found){
+                O.textContent="পাওয়া যায়নি";
+                if(T.problems>0){
+                  var a=mk("a","","রিপোর্ট দেখুন: "+T.problems+"টি ফাইল/লিংকে সমস্যা আছে, রোলটা ওখানে থাকতে পারে");
+                  a.href="report.html";
+                  O.appendChild(mk("br"));O.appendChild(a);
+                }
+              }
             });
           }
           Q.addEventListener("input",search);
@@ -346,8 +551,14 @@ jobs:
         if: always()
         run: |
           cd datarepo
-          rm -rf .git site
-          if [ -d ../site ] && [ "$(du -sm ../site | cut -f1)" -lt 500 ]; then cp -r ../site site; fi
+          rm -rf ../oldsite
+          mv site ../oldsite 2>/dev/null || true
+          rm -rf .git
+          if [ -d ../site ] && [ "$(du -sm ../site | cut -f1)" -lt 500 ]; then
+            cp -r ../site site
+          elif [ -d ../oldsite ]; then
+            mv ../oldsite site
+          fi
           git init -q
           git config user.name "bteb-bot"
           git config user.email "bteb-bot@users.noreply.github.com"
