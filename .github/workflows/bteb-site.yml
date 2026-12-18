@@ -344,13 +344,26 @@ jobs:
                       if md:
                           dept = " ".join(md.group(1).split())
                       in_hdr = False
-                  if not sec or not inst or not has_roll:
+                  if not has_roll:
                       continue
+                  unknown = (not sec) or (not inst)
                   starts = [mm.start() for mm in re.finditer(ROLL, s)]
                   chunks = [s[a: starts[i + 1] if i + 1 < len(starts) else len(s)] for i, a in enumerate(starts)]
                   nunb = sum(1 for c in chunks if not bal(c))
                   for chunk in chunks:
                       roll = chunk[:6]
+                      if unknown:
+                          # চেনা গেল না: তবু রোল হারাবে না। শিরোনামের লেখা সহ রাখা হয়, যাতে রিপোর্টে দেখে নিয়ম যোগ করা যায়
+                          why = "প্রতিষ্ঠানের লাইন চেনা যায়নি" if not inst else "শ্রেণি চেনা যায়নি"
+                          hh = " ".join(hdr.split())[:200]
+                          key = (roll, "other", inst, src, sem, "x")
+                          if key in seen:
+                              continue
+                          seen.add(key)
+                          recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
+                                       "sem": sem, "status": "other", "gpa": "", "subs": [],
+                                       "note": why + (": " + hh if hh else ""), "snip": " ".join(chunk.split())[:150]})
+                          continue
                       subs = []
                       if sec in ("pass", "promoted"):
                           mg = re.search(r"gpa\d\s*:\s*(ref|\d(?:\.\d+)?)", chunk, re.I)
@@ -581,20 +594,38 @@ jobs:
                       "scanned": scanned, "stats": stats, "pdfs": len(pdfs), "files": len(allf),
                       "expected": expected, "problems": problems, "retry": retry, "tries": tries}
 
-          failed_links, failed_urls, pending = [], set(), 0
-          for i, (title, url, cat) in enumerate(links):
-              sp = STORE + "/%s.json.gz" % hashlib.md5(url.encode()).hexdigest()
-              rm = sp[:-8] + ".retry"
-              tries = 0
-              if os.path.exists(sp):
-                  if not os.path.exists(rm):
-                      continue
+          def need_work(sp, rm, pvm):
+              # (করতে হবে?, এ পর্যন্ত চেষ্টা)
+              if not os.path.exists(sp):
+                  return True, 0
+              if os.path.exists(rm):
                   try:
                       tries = int(open(rm).read().strip() or 1)
                   except Exception:
                       tries = 1
-                  if tries >= MAXTRIES:
-                      continue
+                  return tries < MAXTRIES, tries
+              if os.path.exists(pvm):
+                  return False, 0
+              # শ্রেণি-অজানা রোল এখন "other" হিসেবে ধরা হয়, তাই আগের ফলে raw রোল থাকলে একবার আবার
+              try:
+                  with gzip.open(sp, "rt", encoding="utf-8") as fh:
+                      stale = any(x[2] > 0 for x in json.load(fh).get("stats", []))
+              except Exception:
+                  stale = True
+              if stale:
+                  return True, 0
+              with open(pvm, "w") as fh:
+                  fh.write("8")
+              return False, 0
+
+          failed_links, failed_urls, pending = [], set(), 0
+          for i, (title, url, cat) in enumerate(links):
+              sp = STORE + "/%s.json.gz" % hashlib.md5(url.encode()).hexdigest()
+              rm = sp[:-8] + ".retry"
+              pvm = sp[:-8] + ".pv"
+              do, tries = need_work(sp, rm, pvm)
+              if not do:
+                  continue
               if time.time() - START > BUDGET:
                   pending += 1
                   continue
@@ -607,6 +638,8 @@ jobs:
                   continue
               with gzip.open(sp, "wt", encoding="utf-8") as fh:
                   json.dump(res, fh, ensure_ascii=False)
+              with open(pvm, "w") as fh:
+                  fh.write("8")
               if res["retry"]:
                   with open(rm, "w") as fh:
                       fh.write(str(tries + 1))
@@ -621,6 +654,7 @@ jobs:
           rows = []
           raw_skipped = 0
           raw_bytes = 0
+          other_cnt = {}
           for title, url, cat in links:
               sp = STORE + "/%s.json.gz" % hashlib.md5(url.encode()).hexdigest()
               if not os.path.exists(sp):
@@ -643,6 +677,9 @@ jobs:
                       c["raw"] += 1
                   c["shards"].setdefault(rec["roll"][:3], []).append(rec)
                   c["count"] += 1
+                  if rec["status"] == "other":
+                      oc = other_cnt.setdefault(rec["note"], [0, rec["roll"], title])
+                      oc[0] += 1
 
           # ---------- রিপোর্ট (ম্যানুয়ালি দেখার তালিকা সহ) ----------
           E = html.escape
@@ -699,6 +736,9 @@ jobs:
           print("পড়া যায়নি PDF:", unread_all)
           print("ম্যানুয়ালি দেখার আইটেম:", len(manual))
 
+          unk_html = "".join('<div class="c w"><b>%d টি রোল</b> (উদাহরণ রোল: %s)<br><small>%s</small><br><small>%s</small></div>' % (v[0], E(v[1]), E(k), E(v[2]))
+                             for k, v in sorted(other_cnt.items(), key=lambda kv: -kv[1][0])[:40])
+
           rep_html = ('<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
                       '<title>সংগ্রহ রিপোর্ট</title><style>body{font-family:sans-serif;margin:0;padding:16px;background:#f5f6f8}'
                       '.c{background:#fff;border-radius:8px;padding:10px;margin-top:8px;border-left:5px solid #1a9a3c;font-size:14px}'
@@ -707,9 +747,11 @@ jobs:
                       '<p><a href="index.html">← সার্চে ফিরুন</a></p>'
                       '<h3>ম্যানুয়ালি দেখতে হবে (%d)</h3>%s'
                       '<h3>সব লিংকের অবস্থা</h3>%s'
+                      '<h3>শ্রেণি চেনা যায়নি এমন রোল (%d ধরনের শিরোনাম) - এই লেখাগুলো আমাকে পাঠান</h3>%s'
                       '<h3>বাদ দেওয়া লিংক (শুধু বাংলা শিরোনাম, রেজাল্ট নয় মনে হয়েছে) (%d)</h3>%s</body></html>') % (
                   len(links), len(rows), len(manual), raw_skipped, len(manual),
                   "".join(manual) or "<p>কিছু নেই, সব ঠিক আছে।</p>", "".join(cards),
+                  len(other_cnt), unk_html or "<p>কিছু নেই।</p>",
                   len(skipped), "".join('<div class="c"><b>%s</b><br><a href="%s">লিংক</a></div>' % (E(a), E(b)) for a, b in skipped))
           with open("site/report.html", "w", encoding="utf-8") as fh:
               fh.write(rep_html)
@@ -725,7 +767,7 @@ jobs:
           #t{font-size:13px;color:#555;margin-bottom:12px}
           select,input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;border:1px solid #bbb;border-radius:8px;margin-bottom:8px;background:#fff}
           .c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
-          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}.ref{border-color:#e90}.unchanged{border-color:#37a}
+          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}.ref{border-color:#e90}.unchanged{border-color:#37a}.other{border-color:#e90}
           .s{font-weight:bold}
           small{color:#666;display:block;margin-top:4px}
           .ocr{color:#b45500}
@@ -774,11 +816,12 @@ jobs:
                     c.appendChild(mk("small","",x.exam+" | "+x.src+" | পৃষ্ঠা "+x.page));
                   }else{
                     c=mk("div","c "+x.status);
-                    c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস"+(x.gpa?", GPA "+x.gpa:""):x.status==="ref"?"রেফার্ড (পরের সেমিস্টারে উন্নীত)":x.status==="unchanged"?"রি-স্ক্রুটিনি: ফল অপরিবর্তিত":"ফেল"+(x.subs.length?": "+x.subs.join(", "):""))));
+                    c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস"+(x.gpa?", GPA "+x.gpa:""):x.status==="ref"?"রেফার্ড (পরের সেমিস্টারে উন্নীত)":x.status==="unchanged"?"রি-স্ক্রুটিনি: ফল অপরিবর্তিত":x.status==="other"?"পাওয়া গেছে (শ্রেণি অজানা, নিচের লেখা দেখুন)":"ফেল"+(x.subs.length?": "+x.subs.join(", "):""))));
                     c.appendChild(mk("div","",x.inst));
                     c.appendChild(mk("small","",r.t.name+" | "+x.dept+" | সেমিস্টার: "+x.sem));
                     c.appendChild(mk("small","",x.exam+" | "+x.src));
                     if(x.note)c.appendChild(mk("small","",x.note));
+                    if(x.snip)c.appendChild(mk("pre","",x.snip));
                   }
                   if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
                   O.appendChild(c);
