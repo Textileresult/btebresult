@@ -35,7 +35,7 @@ jobs:
         id: build
         shell: python
         run: |
-          import re, sys, glob, html, json, os, time, hashlib, shutil, inspect, requests, gdown, pdfplumber
+          import re, sys, glob, html, json, os, time, hashlib, shutil, inspect, gzip, requests, gdown, pdfplumber
 
           START = time.time()
           BUDGET = 300 * 60
@@ -46,7 +46,7 @@ jobs:
               "https://bteb.gov.bd/pages/static-pages/691997b2933eb65569dde217",
           ]
           # parser/OCR বদলালে এই নাম বদলান (store4...) - তখন সব নতুন করে প্রসেস হবে
-          STORE_NAME = "store3"
+          STORE_NAME = "store7"
           for old in glob.glob("datarepo/store*"):
               if os.path.basename(old) != STORE_NAME:
                   shutil.rmtree(old, ignore_errors=True)
@@ -179,7 +179,13 @@ jobs:
                                   print("  ফাইল তালিকা পাওয়া যায়নি:", str(e)[:100])
                           gdown.download_folder(url=url, output=out, quiet=True, **kw)
                       else:
-                          gdown.download(url=url, output=out + "/", quiet=True, fuzzy=True)
+                          dp = inspect.signature(gdown.download).parameters
+                          kw = {"fuzzy": True} if "fuzzy" in dp else {}
+                          gdown.download(url=url, output=out + "/", quiet=True, **kw)
+                          if not glob.glob(out + "/**/*", recursive=True):
+                              mid = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", url)
+                              if mid and "id" in dp:
+                                  gdown.download(id=mid.group(1) or mid.group(2), output=out + "/", quiet=True)
                       if glob.glob(out + "/**/*", recursive=True):
                           return True, expected
                   except Exception as e:
@@ -238,6 +244,181 @@ jobs:
                   flush(dept, buf)
               return len(recs) - n0
 
+          def parse2(text, exam, src, recs, seen):
+              # নতুন ফরম্যাট: "12100 - প্রতিষ্ঠান" (বা "Institute: 15128-...") লাইন, তারপর "It is to be notified..." শিরোনাম + রোলের তালিকা।
+              # শিরোনাম জমিয়ে প্রথম রোল-লাইন এলে একবার শ্রেণি ঠিক হয় (পাস / ৩ বিষয় ফেল / ৪+ ফেল / উন্নীত / ড্রপ আউট ...)।
+              # কলাম মিশে যাওয়ায় লাইন-ভাঙা এন্ট্রির বিষয় তালিকা ইচ্ছে করে খালি রাখা হয়, রোল ও পাস/ফেল ঠিক থাকে।
+              n0 = len(recs)
+              inst, dept, sem, sec = "", "", "", None
+              hdr, in_hdr = "", False
+              NOTE = {"fail3": "৩ বিষয় পর্যন্ত ফেল: ফেল বিষয়ে পরের পরীক্ষায় বসবে",
+                      "failp": "ফেল: ফেল বিষয়ে পরের পরীক্ষায় বসার অনুমতি আছে",
+                      "fail4": "৪+ বিষয়ে ফেল: পরের সেমিস্টারে উঠতে পারেনি (ইরেগুলার)",
+                      "failn": "ফেল: ইরেগুলার হিসেবে ফেল বিষয়ে পরীক্ষায় বসার অনুমতি নেই",
+                      "dropped": "ড্রপ আউট: এই সেমিস্টারে উত্তীর্ণ হয়নি",
+                      "fail": "ফেল"}
+              NOTE_REF = "এই সেমিস্টারে রেফার্ড বিষয় আছে, তবে পরের সেমিস্টারে উন্নীত (বিস্তারিত মূল PDF-এ দেখুন)"
+              NOTE_PROMO = "পরের সেমিস্টারে উন্নীত; আগের সেমিস্টারের রেফার্ড বিষয় থাকতে পারে (মূল PDF-এ দেখুন)"
+              ROLL = r"(?<!\d)\d{6}\s*\("
+              MISS = " (বিষয় তালিকা মূল PDF-এ মিলিয়ে নিন)"
+              SUBRE = r"(?<!\d)(\d{4,5})(?!\d)\s*[\[(]\s*([A-Za-z]+(?:\s*,\s*[A-Za-z]+)*)\s*[\])]"
+
+              def bal(c):
+                  return c.count("(") == c.count(")") and c.count("[") == c.count("]")
+
+              def subs_of(c):
+                  return ["%s[%s]" % (a, re.sub(r"\s+", "", t)) for a, t in re.findall(SUBRE, c)]
+
+              pend = None
+              SEM = r"(\d+(?:st|nd|rd|th))\s+semester"
+
+              def classify(h):
+                  if "passed in all subjects" in h:
+                      return "pass"
+                  if "four or more" in h:
+                      return "fail4"
+                  if "dropped out" in h:
+                      return "dropped"
+                  if "promoted to the next semester" in h:
+                      return "promoted"
+                  if re.search(r"failed\s+up\s*to|three or less", h):
+                      return "fail3"
+                  if "not permitted" in h:
+                      return "failn"
+                  if "permitted to appear" in h:
+                      return "failp"
+                  if "failed" in h:
+                      return "fail"
+                  return None
+
+              for line in text.split("\n"):
+                  s = line.strip()
+                  if not s:
+                      continue
+                  if pend is not None:
+                      # লাইনে একটিমাত্র এন্ট্রি ভাঙলে (অন্য কলাম সম্পূর্ণ) পরের লাইনের বিষয়-কোডগুলো তারই অংশ
+                      if pend["n"] < 3 and re.fullmatch(r"[\d\s,()\[\]TPC]+", s) and not re.search(ROLL, s):
+                          pend["chunk"] += " " + s
+                          pend["n"] += 1
+                          if bal(pend["chunk"]):
+                              sb = subs_of(pend["chunk"])
+                              if sb:
+                                  pend["rec"]["subs"] = sb
+                                  pend["rec"]["note"] = pend["rec"]["note"].replace(MISS, "")
+                              pend = None
+                          continue
+                      pend = None
+                  m = re.match(r"^(?:Institute\s*:\s*)?(\d{4,6})\s*-\s*([A-Za-z].*)$", s)
+                  if m:
+                      inst = m.group(1) + " - " + m.group(2).strip()
+                      sec, hdr, in_hdr = None, "", False
+                      continue
+                  low = s.lower()
+                  m = re.search(SEM, s, re.I)
+                  if m:
+                      sem = m.group(1)
+                  if re.match(r"^(Diploma|Certificate)\b", s) and re.search(r"semester\s+examination", s, re.I):
+                      mm = re.match(r"^(.*?)\s+\d+(?:st|nd|rd|th)\s+semester", s, re.I)
+                      if mm:
+                          dept = " ".join(mm.group(1).split())
+                  if "it is to be notified" in low:
+                      hdr, in_hdr, sec = s, True, None
+                      continue
+                  has_roll = re.search(ROLL, s)
+                  if in_hdr and not has_roll:
+                      if "result is hereby" in low:
+                          in_hdr, sec = False, None
+                      else:
+                          hdr += " " + s
+                      continue
+                  if "result is hereby" in low:
+                      sec = None
+                      continue
+                  if in_hdr:
+                      h = " ".join(hdr.split())
+                      sec = classify(h.lower())
+                      mm = re.search(SEM, h, re.I)
+                      if mm:
+                          sem = mm.group(1)
+                      md = re.search(r"examination\s+of\s+((?:diploma|certificate)\b[^,]*?)\s*,", h, re.I)
+                      if md:
+                          dept = " ".join(md.group(1).split())
+                      in_hdr = False
+                  if not sec or not inst or not has_roll:
+                      continue
+                  starts = [mm.start() for mm in re.finditer(ROLL, s)]
+                  chunks = [s[a: starts[i + 1] if i + 1 < len(starts) else len(s)] for i, a in enumerate(starts)]
+                  nunb = sum(1 for c in chunks if not bal(c))
+                  for chunk in chunks:
+                      roll = chunk[:6]
+                      subs = []
+                      if sec in ("pass", "promoted"):
+                          mg = re.search(r"gpa\d\s*:\s*(ref|\d(?:\.\d+)?)", chunk, re.I)
+                          if mg:
+                              val = mg.group(1)
+                          else:
+                              mg = re.match(r"\d{6}\s*\(\s*(\d(?:\.\d+)?)\s*[),]", chunk)
+                              val = mg.group(1) if mg else ""
+                          if val.lower() == "ref":
+                              status, gpa, note = "ref", "", NOTE_REF
+                          elif sec == "pass":
+                              status, gpa, note = "pass", val, ""
+                          else:
+                              status, gpa, note = "pass", val, NOTE_PROMO
+                      else:
+                          status, gpa = "fail", ""
+                          note = NOTE.get(sec, "ফেল")
+                          if bal(chunk):
+                              subs = subs_of(chunk)
+                          if not subs:
+                              note += MISS
+                      key = (roll, status, inst, src, sem, sec)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
+                                   "sem": sem, "status": status, "gpa": gpa, "subs": subs, "note": note})
+                      if status == "fail" and nunb == 1 and not bal(chunk):
+                          pend = {"rec": recs[-1], "chunk": chunk, "n": 0}
+              return len(recs) - n0
+
+          def parse3(text, exam, src, recs, seen):
+              # "রোলগুলো রি-স্ক্রুটিনি হয়েছে, ফল অপরিবর্তিত" ধরনের নোটিশ: প্রতিষ্ঠানের নাম (কোড ছাড়া), তারপর শুধু রোলের গ্রিড
+              if not re.search(r"re-?scrutini[sz]ed", text, re.I):
+                  return 0
+              n0 = len(recs)
+              inst, want_inst, note, in_list = "", False, "", False
+              for line in text.split("\n"):
+                  s = line.strip()
+                  if not s:
+                      continue
+                  low = s.lower()
+                  if low == "notice":
+                      want_inst, in_list = True, False
+                      continue
+                  if want_inst:
+                      want_inst = False
+                      if re.search(r"[A-Za-z]{3}", s) and "memo" not in low:
+                          inst = s
+                          in_list = False
+                          continue
+                  if re.search(r"re-?scrutini[sz]ed", low):
+                      mm = re.search(r"results? published on ([^,]+,\s*\d{4})", s, re.I)
+                      note = "রি-স্ক্রুটিনি হয়েছে, ফল অপরিবর্তিত" + (" (%s তারিখে প্রকাশিত ফলই বহাল)" % mm.group(1).strip() if mm else "")
+                      in_list = True
+                      continue
+                  if in_list and re.fullmatch(r"(?:\d{6}\s*)+", s):
+                      for roll in re.findall(r"\d{6}", s):
+                          key = (roll, "unchanged", inst, src)
+                          if key in seen:
+                              continue
+                          seen.add(key)
+                          recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": "",
+                                       "sem": "", "status": "unchanged", "gpa": "", "subs": [], "note": note})
+                  elif in_list:
+                      in_list = False
+              return len(recs) - n0
+
           def raw_snips(pages, exam, src, recs, seen, skip):
               # parse যে রোল ধরেনি, সেগুলোও raw হিসেবে রাখা হয় - যাতে কিছু বাদ না পড়ে
               for pn, pt in enumerate(pages):
@@ -270,29 +451,59 @@ jobs:
               complete, since = True, 0
               try:
                   import pytesseract
-                  with pdfplumber.open(f) as pdf:
-                      for i in need:
-                          if i in cache:
-                              continue
-                          if time.time() - START > BUDGET:
-                              complete = False
-                              break
-                          try:
-                              img = pdf.pages[i].to_image(resolution=200).original
-                              cache[i] = pytesseract.image_to_string(img, lang="eng", config="--psm 6")
-                              pdf.pages[i].flush_cache()
-                          except Exception as e:
-                              print("  OCR পাতা ব্যর্থ:", i + 1, str(e)[:100])
-                              complete = False
-                              continue
-                          since += 1
-                          if since % 20 == 0:
-                              save()
+                  import pypdfium2 as pdfium
+                  doc = pdfium.PdfDocument(f)
+                  for i in need:
+                      if i in cache:
+                          continue
+                      if time.time() - START > BUDGET:
+                          complete = False
+                          break
+                      try:
+                          img = doc[i].render(scale=200 / 72).to_pil()
+                          cache[i] = pytesseract.image_to_string(img, lang="eng", config="--psm 6")
+                      except Exception as e:
+                          print("  OCR পাতা ব্যর্থ:", i + 1, str(e)[:100])
+                          complete = False
+                          continue
+                      since += 1
+                      if since % 20 == 0:
+                          save()
               except Exception as e:
                   print("  OCR চালানো যায়নি:", str(e)[:100])
                   complete = False
               save()
               return {i: cache[i] for i in need if i in cache}, complete
+
+          def read_pages(f):
+              pages = []
+              try:
+                  with pdfplumber.open(f) as pdf:
+                      for p in pdf.pages:
+                          try:
+                              pages.append(p.extract_text() or "")
+                          except Exception:
+                              pages.append("")
+                          try:
+                              p.flush_cache()
+                          except Exception:
+                              pass
+                  return pages
+              except Exception as e:
+                  print("  pdfplumber ব্যর্থ:", str(e)[:100])
+              try:
+                  import pypdfium2 as pdfium
+                  doc = pdfium.PdfDocument(f)
+                  out = []
+                  for i in range(len(doc)):
+                      try:
+                          out.append((doc[i].get_textpage().get_text_range() or "").replace("\r\n", "\n").replace("\r", "\n"))
+                      except Exception:
+                          out.append("")
+                  return out
+              except Exception as e:
+                  print("  pypdfium2 ব্যর্থ:", str(e)[:100])
+              return None
 
           def process(title, url, cat, tries):
               out = "pdf/tmp"
@@ -310,23 +521,23 @@ jobs:
                   print("   ফোল্ডারে ফাইল: পাওয়া", len(allf), "/ থাকার কথা", expected)
               if partial:
                   problems.append(["", "ফোল্ডার অসম্পূর্ণ: %d/%d ফাইল নামানো গেছে" % (len(allf), expected), "w"])
-              if folder and len(allf) >= 50:
+              if folder and len(allf) == 50 and (expected is None or expected == 50):
                   problems.append(["", "গুগল ড্রাইভ ফোল্ডারে ৫০ ফাইলের সীমা আছে, বাকি ফাইল থাকতে পারে - ম্যানুয়ালি মিলিয়ে দেখুন", "w"])
               for nm in nonpdf[:30]:
                   problems.append([nm, "PDF নয়, পড়া হয়নি - ম্যানুয়ালি দেখুন", "w"])
               ocr_incomplete = False
               for f in pdfs:
                   src = os.path.relpath(f, out)
-                  try:
-                      with pdfplumber.open(f) as pdf:
-                          pages = []
-                          for p in pdf.pages:
-                              pages.append(p.extract_text() or "")
-                              p.flush_cache()
-                  except Exception:
+                  pages = read_pages(f)
+                  if pages is None:
                       print("  PDF পড়া যায়নি:", src)
                       unread.append(src)
-                      problems.append([src, "PDF খোলা যায়নি", "w"])
+                      try:
+                          with open(f, "rb") as fh:
+                              ispdf = b"%PDF" in fh.read(1024)
+                      except Exception:
+                          ispdf = True
+                      problems.append([src, "PDF খোলা যায়নি" if ispdf else "ফাইলটা আসলে PDF নয় (ড্রাইভের কোটা/অনুমতির পেজ হতে পারে), পরের রানে আবার চেষ্টা হবে", "w"])
                       continue
                   need = [i for i, t in enumerate(pages) if len(t.strip()) < 20]
                   ocr_done = False
@@ -345,7 +556,12 @@ jobs:
                       else:
                           problems.append([src, "%d পাতা OCR করা, রোল/ফল ভুল থাকতে পারে" % len(need), "i"])
                   b0 = len(recs)
-                  n = parse("\n".join(pages), title, src, recs, seen)
+                  all_text = "\n".join(pages)
+                  n = parse(all_text, title, src, recs, seen)
+                  if n == 0:
+                      n = parse2(all_text, title, src, recs, seen)
+                  if n == 0:
+                      n = parse3(all_text, title, src, recs, seen)
                   found = set(r["roll"] for r in recs[b0:])
                   b1 = len(recs)
                   raw_snips(pages, title, src, recs, seen, found)
@@ -367,8 +583,8 @@ jobs:
 
           failed_links, failed_urls, pending = [], set(), 0
           for i, (title, url, cat) in enumerate(links):
-              sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
-              rm = sp[:-5] + ".retry"
+              sp = STORE + "/%s.json.gz" % hashlib.md5(url.encode()).hexdigest()
+              rm = sp[:-8] + ".retry"
               tries = 0
               if os.path.exists(sp):
                   if not os.path.exists(rm):
@@ -389,7 +605,7 @@ jobs:
                   failed_links.append(title)
                   failed_urls.add(url)
                   continue
-              with open(sp, "w", encoding="utf-8") as fh:
+              with gzip.open(sp, "wt", encoding="utf-8") as fh:
                   json.dump(res, fh, ensure_ascii=False)
               if res["retry"]:
                   with open(rm, "w") as fh:
@@ -406,10 +622,10 @@ jobs:
           raw_skipped = 0
           raw_bytes = 0
           for title, url, cat in links:
-              sp = STORE + "/%s.json" % hashlib.md5(url.encode()).hexdigest()
+              sp = STORE + "/%s.json.gz" % hashlib.md5(url.encode()).hexdigest()
               if not os.path.exists(sp):
                   continue
-              with open(sp, encoding="utf-8") as fh:
+              with gzip.open(sp, "rt", encoding="utf-8") as fh:
                   d = json.load(fh)
               for rec in d["records"]:
                   rec["exam"] = title
@@ -509,7 +725,7 @@ jobs:
           #t{font-size:13px;color:#555;margin-bottom:12px}
           select,input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;border:1px solid #bbb;border-radius:8px;margin-bottom:8px;background:#fff}
           .c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
-          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}
+          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}.ref{border-color:#e90}.unchanged{border-color:#37a}
           .s{font-weight:bold}
           small{color:#666;display:block;margin-top:4px}
           .ocr{color:#b45500}
@@ -558,10 +774,11 @@ jobs:
                     c.appendChild(mk("small","",x.exam+" | "+x.src+" | পৃষ্ঠা "+x.page));
                   }else{
                     c=mk("div","c "+x.status);
-                    c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", "))));
+                    c.appendChild(mk("div","s",x.roll+" - "+(x.status==="pass"?"পাস"+(x.gpa?", GPA "+x.gpa:""):x.status==="ref"?"রেফার্ড (পরের সেমিস্টারে উন্নীত)":x.status==="unchanged"?"রি-স্ক্রুটিনি: ফল অপরিবর্তিত":"ফেল"+(x.subs.length?": "+x.subs.join(", "):""))));
                     c.appendChild(mk("div","",x.inst));
                     c.appendChild(mk("small","",r.t.name+" | "+x.dept+" | সেমিস্টার: "+x.sem));
                     c.appendChild(mk("small","",x.exam+" | "+x.src));
+                    if(x.note)c.appendChild(mk("small","",x.note));
                   }
                   if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
                   O.appendChild(c);
@@ -583,7 +800,8 @@ jobs:
           with open("site/index.html", "w", encoding="utf-8") as fh:
               fh.write(PAGE_HTML)
 
-          deploy = (pending == 0) or FIRST
+          # আংশিক ডেটা হলেও deploy হয়; সাইটের ওপরে "N টি বাকি/ব্যর্থ" লেখা থাকে, তাই বিভ্রান্তি হয় না
+          deploy = True
           print("সাইট deploy হবে:", deploy)
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write("deploy=%s\n" % ("true" if deploy else "false"))
@@ -600,6 +818,7 @@ jobs:
           elif [ -d ../oldsite ]; then
             mv ../oldsite site
           fi
+          find . -type f -size +90M -print -delete || true
           git init -q
           git config user.name "bteb-bot"
           git config user.email "bteb-bot@users.noreply.github.com"
