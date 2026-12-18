@@ -31,6 +31,7 @@ jobs:
         run: |
           git clone --depth 1 --branch data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" datarepo || true
           mkdir -p datarepo
+          find datarepo -name '*.json.gz' -exec gunzip -f {} \;
       - name: Build
         id: build
         shell: python
@@ -696,6 +697,7 @@ jobs:
           elif [ -d ../oldsite ]; then
             mv ../oldsite site
           fi
+          find . -path './store*' -name '*.json' -size +20M -exec gzip -f -9 {} \;
           git init -q
           git config user.name "bteb-bot"
           git config user.email "bteb-bot@users.noreply.github.com"
