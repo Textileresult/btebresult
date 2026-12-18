@@ -38,7 +38,7 @@ jobs:
           import re, sys, glob, html, json, os, time, hashlib, shutil, inspect, gzip, requests, gdown, pdfplumber
 
           START = time.time()
-          BUDGET = 300 * 60
+          BUDGET = 90 * 60
           MAXTRIES = 4
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
