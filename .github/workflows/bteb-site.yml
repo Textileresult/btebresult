@@ -40,7 +40,7 @@ jobs:
 
           START = time.time()
           BUDGET = 90 * 60
-          MAXTRIES = 4
+          MAXTRIES = 5
           PARSER_V = 2
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
@@ -363,6 +363,7 @@ jobs:
                       print("  PDF পড়া যায়নি:", src)
                       unread.append(src)
                       problems.append([src, "PDF খোলা যায়নি", "w"])
+                      problems.append([src, "bytes=%d head=%r" % (os.path.getsize(f), open(f, "rb").read(8)), "w"])
                       continue
                   need = [i for i, t in enumerate(pages) if len(t.strip()) < 20]
                   ocr_done = False
