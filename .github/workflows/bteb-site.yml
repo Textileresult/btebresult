@@ -426,6 +426,14 @@ jobs:
                       except Exception:
                           old_d = {}
                       need_re = old_d.get("v", 1) < PARSER_V and any(x[1] == 0 and x[2] > 0 for x in old_d.get("stats", []))
+                      if not need_re and i < RECHECK and old_d.get("expected"):
+                          try:
+                              lst = gdown.download_folder(url=url, quiet=True, skip_download=True, remaining_ok=True)
+                              need_re = bool(lst) and len(lst) != old_d["expected"]
+                              if need_re:
+                                  print("  ফোল্ডারে ফাইল বদলেছে:", title[:80])
+                          except Exception as e:
+                              print("  তালিকা যাচাই হয়নি:", str(e)[:80])
                       old_d = None
                       if not need_re:
                           continue
