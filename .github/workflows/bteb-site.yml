@@ -41,6 +41,7 @@ jobs:
           START = time.time()
           BUDGET = 90 * 60
           MAXTRIES = 5
+          RECHECK = 12
           PARSER_V = 2
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
