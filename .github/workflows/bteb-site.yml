@@ -42,7 +42,7 @@ jobs:
           BUDGET = 90 * 60
           MAXTRIES = 5
           RECHECK = 12
-          PARSER_V = 3
+          PARSER_V = 4
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
           PAGES = [
@@ -58,12 +58,16 @@ jobs:
           os.makedirs(STORE, exist_ok=True)
 
           # ---------- 1. লিংক সংগ্রহ ----------
+          COMB_E = "Engineering, Tourism, Marine Trade"
+          COMB_TA = "Textile + Agriculture (Combined)"
+          AGRI = "Agriculture, Fisheries, Livestock, Forestry"
+
           def cat_of(title):
               t = title.lower()
               tx = bool(re.search(r"textil|textit", t))
               ag = bool(re.search(r"agricultur|fisher|livestock|livetock|forestry|animal health", t))
               if tx and ag:
-                  return "Textile + Agriculture (Combined)"
+                  return COMB_TA
               if tx:
                   return "Textile"
               if "naval" in t:
@@ -75,10 +79,36 @@ jobs:
               if re.search(r"technical education|tttc|board completion", t):
                   return "Technical Education"
               if ag:
-                  return "Agriculture, Fisheries, Livestock, Forestry"
-              if re.search(r"engineering|engg|tourism|marine", t):
-                  return "Engineering, Tourism, Marine Trade"
+                  return AGRI
+              eng = bool(re.search(r"engineering|engg", t))
+              tou = bool(re.search(r"tourism|hospitality", t))
+              mar = bool(re.search(r"marine", t))
+              if eng + tou + mar >= 2:
+                  return COMB_E
+              if tou:
+                  return "Tourism"
+              if mar:
+                  return "Marine Trade"
+              if eng:
+                  return "Engineering"
               return "Other"
+
+          def tech_of(cat, title, rec):
+              # একই লিংকে একাধিক ট্রেড মেশানো থাকলে রেকর্ডের নিজের লেখা দেখে আলাদা করা হয়
+              if cat == COMB_E:
+                  s = " ".join([rec.get("tech") or "", rec.get("dept") or "", rec.get("inst") or ""]).lower()
+                  for pat, nm in (("tourism|hospitality", "Tourism"), ("marine", "Marine Trade"), ("engineering|engg", "Engineering")):
+                      if re.search(pat, s):
+                          return nm
+                  return "Engineering"
+              if cat == COMB_TA:
+                  s = " ".join([rec.get("tech") or "", rec.get("dept") or "", rec.get("inst") or ""]).lower()
+                  if re.search(r"textil|textit", s):
+                      return "Textile"
+                  if re.search(r"agricultur|fisher|livestock|forestry|animal|poultry|dairy|crop", s):
+                      return AGRI
+                  return COMB_TA
+              return cat
 
           # একই লিংকের শিরোনাম পেজে একাধিক টুকরোয় ভাঙা থাকতে পারে (যেমন "D" + "iploma in ...")
           # তাই একই URL-এর সব টুকরো জোড়া লাগানো হয়
@@ -197,6 +227,7 @@ jobs:
                   time.sleep(15)
               return False, expected
 
+          # ---- পুরনো ফরম্যাট ("Institute:" লাইনসহ) ----
           def parse(text, exam, src, recs, seen):
               def add(roll, inst, dept, sem, status, gpa, subs):
                   key = (roll, status, inst, src, sem)
@@ -213,46 +244,221 @@ jobs:
                   secs = re.split(r"(?=\d\.\s*It is to be notified)", blk)[1:] or [blk.split("\n", 1)[-1]]
                   for part in secs:
                       blocks.append(iname + "\n" + part)
-                  for b in blocks:
-                      inst = b.split("\n")[0].strip()
-                      m = re.search(r"in the (\w+) semester", b)
-                      sem = m.group(1) if m else ""
-                      idx = b.find("have failed")
-                      passed = (b[:idx] if idx >= 0 else b).split("The result is hereby")[0]
-                      failed = (b[idx:] if idx >= 0 else "").split("The result is hereby")[0]
+              for b in blocks:
+                  inst = b.split("\n")[0].strip()
+                  m = re.search(r"in the (\w+) semester", b)
+                  sem = m.group(1) if m else ""
+                  idx = b.find("have failed")
+                  passed = (b[:idx] if idx >= 0 else b).split("The result is hereby")[0]
+                  failed = (b[idx:] if idx >= 0 else "").split("The result is hereby")[0]
 
-                      dept = ""
-                      for line in passed.split("\n"):
-                          s = line.strip()
-                          if re.match(r"^\d{2}-", s) and "(" not in s:
-                              dept = s
-                              continue
-                          for mm in re.finditer(r"\b(\d{6})\s*\(([^)]*)\)", line):
-                              val = mm.group(2)
-                              c = re.search(r"CGPA:\s*([\d.]+)", val)
-                              if c:
-                                  g = c.group(1)
-                              else:
-                                  n = re.search(r"\d\.\d+", val)
-                                  g = n.group(0) if n else ""
-                              add(mm.group(1), inst, dept, sem, "pass", g, [])
-
-                      def flush(dept, buf):
-                          ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
-                          for i, mm in enumerate(ms):
-                              end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
-                              subs = re.findall(r"\d{5}\[[TP,]+\]", buf[mm.start():end])
-                              add(mm.group(1), inst, dept, sem, "fail", "", subs)
-
-                      dept, buf = "", ""
-                      for line in failed.split("\n"):
-                          s = line.strip()
-                          if re.match(r"^\d{2}-", s) and "(" not in s:
-                              flush(dept, buf)
-                              dept, buf = s, ""
+                  dept = ""
+                  for line in passed.split("\n"):
+                      s = line.strip()
+                      if re.match(r"^\d{2}-", s) and "(" not in s:
+                          dept = s
+                          continue
+                      for mm in re.finditer(r"\b(\d{6})\s*\(([^)]*)\)", line):
+                          val = mm.group(2)
+                          c = re.search(r"CGPA:\s*([\d.]+)", val)
+                          if c:
+                              g = c.group(1)
                           else:
-                              buf += " " + s
-                      flush(dept, buf)
+                              n = re.search(r"\d\.\d+", val)
+                              g = n.group(0) if n else ""
+                          add(mm.group(1), inst, dept, sem, "pass", g, [])
+
+                  def flush(dept, buf):
+                      ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
+                      for i, mm in enumerate(ms):
+                          end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
+                          subs = re.findall(r"\d{5}\[[TP,]+\]", buf[mm.start():end])
+                          add(mm.group(1), inst, dept, sem, "fail", "", subs)
+
+                  dept, buf = "", ""
+                  for line in failed.split("\n"):
+                      s = line.strip()
+                      if re.match(r"^\d{2}-", s) and "(" not in s:
+                          flush(dept, buf)
+                          dept, buf = s, ""
+                      else:
+                          buf += " " + s
+                  flush(dept, buf)
+              return len(recs) - n0
+
+          # ---- নতুন নোটিশ ফরম্যাট: "12053 - Institute..." + সেকশন 1 (পাস) / 2 (Promoted) / 25 (Dropped Out) ----
+          NHEAD = re.compile(r"(?m)^[ \t]*(\d{4,6})[ \t]*-[ \t]*([A-Za-z][^\n]*)$")
+          NSEC = re.compile(r"(?m)^[ \t]*(\d{1,2})[ \t]+It is to be notified")
+          NROLL = re.compile(r"(?<!\d)(\d{6})\s*[\(\{]")
+          NSUB = re.compile(r"\d{5}\s*[\(\[]\s*[TP](?:\s*,\s*[TP])*\s*[\)\]]")
+          NEND = re.compile(r"Note\s*:|Memo No|Page\s+\d+\s+of")
+
+          def notice_text(p, plain):
+              # টেবিলের ৪টা কলাম আলাদা করে পড়া, যাতে এক কলামের ভাঙা লাইন অন্য কলামের সাথে মিশে না যায়
+              if "to be notified" not in plain:
+                  return plain
+              try:
+                  words = p.extract_words(x_tolerance=2, y_tolerance=2)
+                  rolls = sorted(w["x0"] for w in words if re.fullmatch(r"\d{6}", w["text"]))
+                  if not rolls:
+                      return plain
+                  groups = []
+                  for x in rolls:
+                      if groups and x - groups[-1][-1] <= 8:
+                          groups[-1].append(x)
+                      else:
+                          groups.append([x])
+                  starts = [min(g) for g in groups]
+                  words.sort(key=lambda w: w["top"])
+                  lines = []
+                  for w in words:
+                      if lines and abs(w["top"] - lines[-1][0]) <= 3:
+                          lines[-1][1].append(w)
+                      else:
+                          lines.append([w["top"], [w]])
+                  out = []
+                  holder = [None]
+
+                  def flush_cols():
+                      if holder[0]:
+                          for cw in holder[0]:
+                              out.append(" ".join(cw))
+                      holder[0] = None
+
+                  for top, ws in lines:
+                      ws.sort(key=lambda w: w["x0"])
+                      txt = " ".join(w["text"] for w in ws)
+                      hasroll = any(re.fullmatch(r"\d{6}", w["text"]) for w in ws)
+                      if re.match(r"(Note\s*:|Memo No|Page\s+\d|\d{1,2}\s+It is to be notified|\d{4,6}\s*-\s*[A-Za-z])", txt):
+                          flush_cols()
+                          out.append(txt)
+                          continue
+                      if holder[0] is None and hasroll:
+                          holder[0] = [[] for _ in starts]
+                      if holder[0] is not None:
+                          for w in ws:
+                              ci = 0
+                              for k, s0 in enumerate(starts):
+                                  if w["x0"] >= s0 - 4:
+                                      ci = k
+                              holder[0][ci].append(w["text"])
+                      else:
+                          out.append(txt)
+                  flush_cols()
+                  return "\n".join(out)
+              except Exception:
+                  return plain
+
+          def notice_ctx(head):
+              low = head.lower()
+              if "passed in all" in low:
+                  st = "pass"
+              elif "promoted" in low:
+                  st = "promoted"
+              elif "dropped" in low:
+                  st = "dropped"
+              elif "four or more" in low:
+                  st = "f4"
+              elif "failed" in low or "referred" in low:
+                  st = "fail"
+              else:
+                  st = None
+              m = re.search(r"(\d+)\s*(?:st|nd|rd|th)\s+semester", head, re.I)
+              h = re.search(r"held\s+in\s+([A-Za-z][A-Za-z\- ]*?,?\s*\d{4})", head)
+              t = re.search(r"DIPLOMA[\s-]+IN[\s-]+([A-Za-z][A-Za-z &]*?)\s*(?:\(|,|\d)", head, re.I)
+              return {"st": st, "sem": m.group(1) if m else "", "held": h.group(1).strip() if h else "",
+                      "tech": t.group(1).strip() if t else ""}
+
+          def notice_emit(rest, ctx, inst, date, isre, exam, src, recs, seen, pn):
+              if not ctx or not ctx["st"]:
+                  return
+              dt = ""
+              dm = re.match(r"(\d{2})-(\d{2})-(\d{4})", date or "")
+              if dm:
+                  dt = dm.group(3) + dm.group(2) + dm.group(1)
+              ms = list(NROLL.finditer(rest))
+              for i, mm in enumerate(ms):
+                  sb = rest[mm.end(): ms[i + 1].start() if i + 1 < len(ms) else len(rest)]
+                  roll = mm.group(1)
+                  st = ctx["st"]
+                  if st == "pass":
+                      g = re.search(r"(?<![\d.])(\d\.\d{1,2})(?!\d)", sb)
+                      status, gpa, subs, tag = "pass", (g.group(1) if g else ""), [], ""
+                  else:
+                      subs = [re.sub(r"\s+", "", x).replace("[", "(").replace("]", ")") for x in NSUB.findall(sb)]
+                      status, gpa = "fail", ""
+                      tag = {"promoted": "promoted", "dropped": "dropped", "f4": "f4"}.get(st, "")
+                  key = (roll, status, tag, inst, ctx["sem"], gpa, tuple(subs), src)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  rec = {"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": "", "sem": ctx["sem"],
+                         "status": status, "gpa": gpa, "subs": subs, "tag": tag, "date": date, "dt": dt,
+                         "held": ctx["held"], "tech": ctx["tech"], "page": pn + 1}
+                  if isre:
+                      rec["re"] = True
+                  recs.append(rec)
+
+          def parse_notice(pages, exam, src, recs, seen):
+              n0 = len(recs)
+              inst, date, ctx = "", "", None
+              for pn, pt in enumerate(pages):
+                  dm = re.search(r"Date\s*:\s*(\d{2})-(\d{2})-(\d{4})", pt)
+                  if dm:
+                      date = "%s-%s-%s" % dm.groups()
+                  isre = bool(re.search(r"re-?scrutiny|re-?evaluation", pt, re.I)) or bool(re.search(r"re-?scrutiny|re-?evaluation", exam, re.I))
+                  ev = [(m.start(), "h", m) for m in NHEAD.finditer(pt)] + [(m.start(), "s", m) for m in NSEC.finditer(pt)]
+                  ev.sort(key=lambda e: e[0])
+                  for i, (pos, kind, m) in enumerate(ev):
+                      end = ev[i + 1][0] if i + 1 < len(ev) else len(pt)
+                      raw = pt[pos:end]
+                      cut = NEND.search(raw)
+                      if cut:
+                          raw = raw[:cut.start()]
+                      if kind == "h":
+                          inst = (m.group(1) + "-" + m.group(2).strip())[:150]
+                          rest = raw.split("\n", 1)[1] if "\n" in raw else ""
+                          rest = " ".join(rest.split())
+                          if ctx and NROLL.search(rest):
+                              notice_emit(rest, ctx, inst, date, isre, exam, src, recs, seen, pn)
+                          continue
+                      flat = " ".join(raw.split())
+                      fm = NROLL.search(flat)
+                      head = flat[:fm.start()] if fm else flat
+                      rest = flat[fm.start():] if fm else ""
+                      ctx = notice_ctx(head)
+                      notice_emit(rest, ctx, inst, date, isre, exam, src, recs, seen, pn)
+              return len(recs) - n0
+
+          # ---- ম্যানুয়াল CGPA বিজ্ঞপ্তির টেবিল (নাম, রোল, রেজি. নং, প্রতিষ্ঠান, সময়, CGPA) ----
+          MON = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+
+          def parse3(pages, exam, src, recs, seen):
+              n0 = len(recs)
+              for pn, pt in enumerate(pages):
+                  flat = " ".join(pt.split())
+                  regs = list(re.finditer(r"(?<!\d)(\d{10})(?!\d)", flat))
+                  for i, rm in enumerate(regs):
+                      seg = flat[rm.end(): regs[i + 1].start() if i + 1 < len(regs) else len(flat)]
+                      rl = re.search(r"(?<![\d.])(\d{6})(?![\d.])", seg)
+                      gp = re.search(r"(?<![\d.])(\d\.\d{2})(?![\d.])", seg)
+                      if not rl or not gp:
+                          continue
+                      roll = rl.group(1)
+                      im = re.search(r"\(\s*(\d{5})\s*\)\s*-?\s*(.+?)(?=\s+" + MON + r"[a-z]*[,\s-]|\s+57\.|\s+\d{4}\b|$)", seg)
+                      inst = (im.group(1) + "-" + im.group(2).strip())[:150] if im else ""
+                      dt_m = re.search(r"(\d{2})-(\d{2})-(\d{4})", seg)
+                      date = "%s-%s-%s" % dt_m.groups() if dt_m else ""
+                      dtv = (dt_m.group(3) + dt_m.group(2) + dt_m.group(1)) if dt_m else ""
+                      hm = re.search(r"(" + MON + r"[a-z]*[,\s]*\d{4}(?:\s*-\s*[A-Za-z]+[,\s]*\d{4})?)", seg)
+                      dp = re.search(r"(?<!\d)(\d{2}-[A-Za-z]+)", seg)
+                      key = (roll, "cgpa", gp.group(1), inst, src)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dp.group(1) if dp else "",
+                                   "sem": "", "status": "pass", "gpa": gp.group(1), "subs": [], "tag": "", "date": date,
+                                   "dt": dtv, "held": hm.group(1) if hm else "", "manual": True, "page": pn + 1})
               return len(recs) - n0
 
           def parse2(pages, exam, src, recs, seen, skip):
@@ -363,9 +569,11 @@ jobs:
                   src = os.path.relpath(f, out)
                   try:
                       with pdfplumber.open(f) as pdf:
-                          pages = []
+                          pages, nts = [], []
                           for p in pdf.pages:
-                              pages.append(p.extract_text() or "")
+                              tx_ = p.extract_text() or ""
+                              pages.append(tx_)
+                              nts.append(notice_text(p, tx_))
                               p.flush_cache()
                   except Exception:
                       print("  PDF পড়া যায়নি:", src)
@@ -381,6 +589,7 @@ jobs:
                       got, complete = ocr_pages(f, key, need)
                       for i, t in got.items():
                           pages[i] = t
+                          nts[i] = t
                       ocr_done = True
                       if len(need) == len(pages):
                           scanned.append(src)
@@ -390,7 +599,18 @@ jobs:
                       else:
                           problems.append([src, "%d পাতা OCR করা, রোল/ফল ভুল থাকতে পারে" % len(need), "i"])
                   b0 = len(recs)
-                  n = parse("\n".join(pages), title, src, recs, seen)
+                  parse("\n".join(pages), title, src, recs, seen)
+                  if len(recs) == b0:
+                      try:
+                          parse_notice(nts, title, src, recs, seen)
+                      except Exception as e:
+                          print("  নোটিশ ফরম্যাট পড়া ব্যর্থ:", str(e)[:100])
+                  if len(recs) == b0:
+                      try:
+                          parse3(pages, title, src, recs, seen)
+                      except Exception as e:
+                          print("  ম্যানুয়াল CGPA ফরম্যাট পড়া ব্যর্থ:", str(e)[:100])
+                  n = len(recs) - b0
                   found = set(r["roll"] for r in recs[b0:])
                   b1 = len(recs)
                   parse2(pages, title, src, recs, seen, found)
@@ -426,13 +646,17 @@ jobs:
               tries = 0
               if os.path.exists(sp):
                   if not os.path.exists(rm):
-                      # নতুন পার্সারে আগের raw-only ফাইল আবার পড়া হবে
+                      # নতুন পার্সারে শুধু আগের raw-only বা "ভিন্ন ফরম্যাট" ফাইল আবার পড়া হবে, বাকি ডেটা ছোঁয়া হবে না
                       try:
                           with open(sp, encoding="utf-8") as fh:
                               old_d = json.load(fh)
                       except Exception:
                           old_d = {}
-                      need_re = old_d.get("v", 1) < PARSER_V# and any(x[1] == 0 and x[2] > 0 for x in old_d.get("stats", []))
+                      need_re = False
+                      if old_d.get("v", 1) < PARSER_V:
+                          st_ = old_d.get("stats", [])
+                          need_re = any(x[1] == 0 and x[2] > 0 for x in st_) or any(
+                              "ভিন্ন ফরম্যাট" in (p_[1] if len(p_) > 1 else "") for p_ in old_d.get("problems", []))
                       if not need_re and i < RECHECK and old_d.get("expected"):
                           try:
                               lst = gdown.download_folder(url=url, quiet=True, skip_download=True, remaining_ok=True)
@@ -483,12 +707,20 @@ jobs:
                   continue
               with open(sp, encoding="utf-8") as fh:
                   d = json.load(fh)
-              c = cats.setdefault(cat, {"shards": {}, "count": 0, "raw": 0, "exams": 0})
-              c["exams"] += 1
               unread_all += d["unread"]
               rows.append((title, url, cat, d))
+              ecount = set()
               for rec in d["records"]:
+                  rc = tech_of(cat, title, rec)
+                  c = cats.setdefault(rc, {"shards": {}, "count": 0, "raw": 0, "exams": 0})
+                  if rc not in ecount:
+                      ecount.add(rc)
+                      c["exams"] += 1
                   rec["o"] = oi
+                  rec.pop("tech", None)
+                  rec.pop("page", None)
+                  if re.search(r"\d", rec.get("sem") or ""):
+                      rec.pop("src", None)
                   if rec["status"] == "raw":
                       sz = len(rec["snip"]) + 120
                       if raw_bytes + sz > RAW_BUDGET:
@@ -530,6 +762,8 @@ jobs:
 
           techs, total = [], 0
           for cat, c in sorted(cats.items()):
+              if c["count"] == 0:
+                  continue
               slug = re.sub(r"[^a-z0-9]+", "-", cat.lower()).strip("-") or "other"
               base = "site/d/" + slug
               os.makedirs(base, exist_ok=True)
@@ -580,12 +814,19 @@ jobs:
           #t{font-size:13px;color:#555;margin-bottom:12px}
           select,input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;border:1px solid #bbb;border-radius:8px;margin-bottom:8px;background:#fff}
           .c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
-          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}.ref{border-color:#36c}
+          .pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#999}.ref{border-color:#36c}
+          .prom{border-color:#e90}.drop{border-color:#900;background:#fff5f5}
+          .inst{border-color:#036;background:#eef4ff}
+          .pend{border-color:#d33;background:#fff8f0}
+          .th{margin:26px 0 0;font-size:19px;border-bottom:2px solid #bbb;padding-bottom:4px}
           .sh{margin:18px 0 0;font-size:16px}
           .s{font-weight:bold}
           small{color:#666;display:block;margin-top:4px}
+          .ok{color:#1a7a2c}
           .ocr{color:#b45500}
+          .chip{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8eefc;color:#036;font-size:12px;margin-left:6px}
           pre{white-space:pre-wrap;font-size:12px;margin:6px 0 0}
+          details{margin-top:6px}
           </style></head><body>
           <h1>BTEB ডিপ্লোমা রেজাল্ট</h1>
           <div id="t">লোড হচ্ছে...</div>
@@ -595,6 +836,8 @@ jobs:
           <p style="margin-top:24px"><a href="report.html">সংগ্রহ রিপোর্ট (কী কী নেওয়া হয়েছে, কোনটা ম্যানুয়ালি দেখতে হবে)</a></p>
           <script>
           var T={techs:[]},C={};
+          var SEM=["","১ম","২য়","৩য়","৪র্থ","৫ম","৬ষ্ঠ","৭ম","৮ম"];
+          var WORDN={first:1,second:2,third:3,fourth:4,fifth:5,sixth:6,seventh:7,eighth:8};
           function mk(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
           function bn(s){return s.replace(/[০-৯]/g,function(d){return "০১২৩৪৫৬৭৮৯".indexOf(d)})}
           function load(p){if(!C[p]){C[p]=fetch(p).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}return C[p]}
@@ -608,78 +851,143 @@ jobs:
             if(d.problems>0)m+=" | "+d.problems+"টি আইটেম ম্যানুয়ালি দেখতে হবে";
             document.getElementById("t").textContent=m;
           });
+          function semNum(x){
+            if(x.manual)return -2;
+            var s0=x.sem||"";var m=s0.match(/\d+/);
+            if(m){var k=+m[0];return k>8?0:k}
+            var w=WORDN[s0.toLowerCase()];if(w)return w;
+            var s=x.src||"";
+            m=s.match(/(\d+)(?:st|nd|rd|th)[ _-]*sem/i)||s.match(/(?:^|[^\d])(\d)(?:st|nd|rd|th)(?:[^a-z]|$)/i);
+            var k2=m?+m[1]:0;return k2>8?0:k2;
+          }
+          function newer(a,b){
+            var da=a.dt||"",db=b.dt||"";
+            if(da!==db)return da<db?1:-1;
+            return (a.o||0)-(b.o||0);
+          }
+          function dkey(x){return [x.status,x.tag||"",x.gpa||"",(x.subs||[]).join(","),x.info||"",x.snip||""].join("|")}
+          function uniq(arr){var seen={},out=[];arr.forEach(function(x){var k=dkey(x);if(!seen[k]){seen[k]=1;out.push(x)}});return out}
+          function label(x){
+            if(x.status==="pass")return "পাস, "+(x.manual?"CGPA ":"GPA ")+x.gpa;
+            if(x.tag==="promoted")return "Promoted (পরের সেমিস্টারে উন্নীত)";
+            if(x.tag==="dropped")return "Dropped Out";
+            if(x.tag==="f4")return "৪টি বা বেশি বিষয়ে ফেইল";
+            return "ফেল/রেফার্ড";
+          }
+          function card(x,note,hdrInst){
+            var cls="c "+(x.tag==="dropped"?"drop":(x.tag==="promoted"?"prom":x.status));
+            var c=mk("div",cls);
+            var h=mk("div","s",label(x));
+            if(x.re)h.appendChild(mk("span","chip","পুনর্মূল্যায়ন"));
+            c.appendChild(h);
+            if(x.status!=="pass"&&x.subs&&x.subs.length)c.appendChild(mk("div","","রেফার্ড বিষয়: "+x.subs.join(", ")));
+            if(note)c.appendChild(mk("small","ok",note));
+            var meta=[];
+            if(x.date)meta.push("প্রকাশ: "+x.date);
+            if(x.held)meta.push("পরীক্ষা: "+x.held);
+            if(meta.length)c.appendChild(mk("small","",meta.join(" | ")));
+            if(x.exam)c.appendChild(mk("small","",x.exam));
+            if(x.inst&&x.inst!==hdrInst)c.appendChild(mk("small","",x.inst));
+            if(x.dept)c.appendChild(mk("small","","বিভাগ: "+x.dept));
+            if(x.manual)c.appendChild(mk("small","ocr","ম্যানুয়াল বিজ্ঞপ্তি থেকে নেওয়া, প্রতিষ্ঠানের নাম অসম্পূর্ণ হতে পারে"));
+            if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
+            return c;
+          }
+          function simple(x){
+            var c;
+            if(x.status==="raw"){
+              c=mk("div","c raw");
+              c.appendChild(mk("pre","",x.snip));
+            }else{
+              c=mk("div","c ref");
+              c.appendChild(mk("div","s","রেফার্ড/ফেল বিষয়"+(x.subs&&x.subs.length?": "+x.subs.join(", "):"")));
+              if(x.info)c.appendChild(mk("small","","PDF-এর তথ্য: "+x.info));
+            }
+            if(x.exam)c.appendChild(mk("small","",x.exam));
+            if(x.ocr)c.appendChild(mk("small","ocr","⚠ OCR করা, ভুল থাকতে পারে"));
+            return c;
+          }
+          function renderTech(t,recs){
+            var box=mk("div","tb");
+            box.appendChild(mk("h2","th",t.name));
+            var normal=[],refs=[],raws=[];
+            recs.forEach(function(x){
+              if(x.status==="raw")raws.push(x);
+              else if(x.status==="ref")refs.push(x);
+              else normal.push(x);
+            });
+            normal.sort(newer);
+            var insts=[],dept="";
+            normal.forEach(function(x){
+              if(x.inst&&insts.indexOf(x.inst)<0)insts.push(x.inst);
+              if(!dept&&x.dept)dept=x.dept;
+            });
+            var hdr=insts.length?insts[0]:"";
+            if(hdr||dept){
+              var ic=mk("div","c inst");
+              ic.appendChild(mk("div","s",hdr||"ইনস্টিটিউট জানা নেই"));
+              if(dept)ic.appendChild(mk("small","","বিভাগ: "+dept));
+              if(insts.length>1)ic.appendChild(mk("small","","আগের ইনস্টিটিউট: "+insts.slice(1).join(" ; ")));
+              box.appendChild(ic);
+            }
+            var bySem={};
+            normal.forEach(function(x){var n=semNum(x);(bySem[n]=bySem[n]||[]).push(x)});
+            var rank=function(n){return n>0?n:(n===-2?55:60)};
+            var ns=Object.keys(bySem).map(Number).sort(function(a,b){return rank(a)-rank(b)});
+            var pend=[],blocks=[];
+            ns.forEach(function(n){
+              var arr=uniq(bySem[n].sort(newer));
+              var main=arr[0],older=arr.slice(1);
+              var note="";
+              if(main.status==="pass"&&older.some(function(z){return z.status!=="pass"}))note="আগে ফেইল/রেফার্ড ছিল, এখন পাস";
+              if(main.status==="fail"&&main.subs&&main.subs.length&&n>0)pend.push({n:n,subs:main.subs});
+              blocks.push({n:n,main:main,older:older,note:note});
+            });
+            if(pend.length){
+              var tot=0;pend.forEach(function(p){tot+=p.subs.length});
+              var pc=mk("div","c pend");
+              pc.appendChild(mk("div","s","রেফার্ড বাকি (প্রকাশিত তথ্য অনুযায়ী): মোট "+tot+"টি বিষয়"));
+              pend.forEach(function(p){pc.appendChild(mk("small","",SEM[p.n]+" সেমিস্টার: "+p.subs.join(", ")))});
+              box.appendChild(pc);
+            }
+            blocks.forEach(function(b){
+              box.appendChild(mk("h3","sh",b.n>0?SEM[b.n]+" সেমিস্টার":(b.n===-2?"চূড়ান্ত CGPA (ম্যানুয়াল বিজ্ঞপ্তি)":"সেমিস্টার জানা নেই")));
+              box.appendChild(card(b.main,b.note,hdr));
+              if(b.older.length){
+                var dd=mk("details");
+                dd.appendChild(mk("summary","","আগের ফল ("+b.older.length+"টি)"));
+                b.older.forEach(function(z){dd.appendChild(card(z,"",hdr))});
+                box.appendChild(dd);
+              }
+            });
+            refs=uniq(refs.sort(newer));raws=uniq(raws.sort(newer));
+            if(refs.length){
+              box.appendChild(mk("h3","sh","রেফার্ড তালিকা (সেমিস্টার জানা নেই)"));
+              refs.forEach(function(x){box.appendChild(simple(x))});
+            }
+            if(raws.length){
+              var rd=mk("details");
+              rd.appendChild(mk("summary","","PDF-এর লেখা থেকে পাওয়া, ফরম্যাট চেনা যায়নি ("+raws.length+"টি)"));
+              raws.forEach(function(x){rd.appendChild(simple(x))});
+              box.appendChild(rd);
+            }
+            return box;
+          }
           function search(){
             var v=bn(Q.value.trim());O.textContent="";
             if(!/^\d{6}$/.test(v))return;
             O.textContent="খুঁজছি...";
             var sel=S.value,p=v.slice(0,3),jobs=[];
             T.techs.filter(function(t){return sel==="all"||t.slug===sel}).forEach(function(t){
-              if(t.prefixes.indexOf(p)>=0)jobs.push(load("d/"+t.slug+"/"+p+".json").then(function(a){return {t:t,recs:a||[]}}));
+              if(t.prefixes.indexOf(p)>=0)jobs.push(load("d/"+t.slug+"/"+p+".json").then(function(a){
+                return {t:t,recs:(a||[]).filter(function(x){return x.roll===v})};
+              }));
             });
             Promise.all(jobs).then(function(rs){
               if(bn(Q.value.trim())!==v)return;
               O.textContent="";var found=false;
-              var SEM=["","১ম","২য়","৩য়","৪র্থ","৫ম","৬ষ্ঠ","৭ম","৮ম"];
-              function semNum(x){
-                var m=(x.sem||"").match(/\d+/);if(m)return +m[0];
-                var s=x.src||"";
-                m=s.match(/(\d+)(?:st|nd|rd|th)[ _-]*sem/i)||s.match(/(?:^|[^\d])(\d)(?:st|nd|rd|th)(?:[^a-z]|$)/i);
-                return m?+m[1]:0;
-              }
-              var groups={},order=[];
               rs.forEach(function(r){
-                r.recs.forEach(function(x){
-                  if(x.roll!==v)return;found=true;
-                  var k=[x.status,x.gpa||"",(x.subs||[]).join(","),x.inst||"",x.dept||"",x.sem||"",x.info||"",x.snip||""].join("|");
-                  var o=x.o===undefined?9999:x.o;
-                  if(!groups[k]){groups[k]={x:x,t:r.t,src:[],o:o};order.push(k)}
-                  if(o<groups[k].o)groups[k].o=o;
-                  groups[k].src.push(x.exam+" | "+x.src+(x.page?" | পৃষ্ঠা "+x.page:""));
-                });
-              });
-              function makeCard(g){
-                var x=g.x,c;
-                if(x.status==="raw"){
-                  c=mk("div","c raw");
-                  c.appendChild(mk("div","s","PDF-এর লেখা থেকে পাওয়া ("+g.t.name+")"));
-                  c.appendChild(mk("pre","",x.snip));
-                }else if(x.status==="ref"){
-                  c=mk("div","c ref");
-                  c.appendChild(mk("div","s","রেফার্ড/ফেল বিষয়"+(x.subs&&x.subs.length?": "+x.subs.join(", "):"")));
-                  if(x.info)c.appendChild(mk("small","","PDF-এর তথ্য: "+x.info));
-                  c.appendChild(mk("small","",g.t.name));
-                }else{
-                  c=mk("div","c "+x.status);
-                  c.appendChild(mk("div","s",x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", ")));
-                  if(x.inst)c.appendChild(mk("div","",x.inst));
-                  c.appendChild(mk("small","",g.t.name+(x.dept?" | "+x.dept:"")));
-                }
-                c.appendChild(mk("small","",g.src[0]));
-                if(g.src.length>1){
-                  var d=mk("details");
-                  d.appendChild(mk("summary","","একই ফল আরও "+(g.src.length-1)+"টি ফাইলে আছে"));
-                  g.src.slice(1).forEach(function(z){d.appendChild(mk("small","",z))});
-                  c.appendChild(d);
-                }
-                if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
-                return c;
-              }
-              var bySem={};
-              order.forEach(function(k){
-                var g=groups[k];var n=g.x.status==="raw"?-1:semNum(g.x);if(n>8)n=0;
-                (bySem[n]=bySem[n]||[]).push(g);
-              });
-              var rank=function(n){return n>0?n:(n===0?50:60)};
-              Object.keys(bySem).map(Number).sort(function(a,b){return rank(a)-rank(b)}).forEach(function(n){
-                var arr=bySem[n].sort(function(a,b){return a.o-b.o});
-                O.appendChild(mk("h3","sh",n>0?SEM[n]+" সেমিস্টার":(n===0?"সেমিস্টার জানা নেই":"PDF-এর লেখা থেকে পাওয়া (ফরম্যাট চেনা যায়নি)")));
-                O.appendChild(makeCard(arr[0]));
-                if(arr.length>1){
-                  var dd=mk("details");
-                  dd.appendChild(mk("summary","","আরও "+(arr.length-1)+"টি ফল/পরীক্ষা (আগের বা সংশোধিত)"));
-                  arr.slice(1).forEach(function(g){dd.appendChild(makeCard(g))});
-                  O.appendChild(dd);
-                }
+                if(r.recs.length){found=true;O.appendChild(renderTech(r.t,r.recs))}
               });
               if(!found){
                 O.textContent="পাওয়া যায়নি";
