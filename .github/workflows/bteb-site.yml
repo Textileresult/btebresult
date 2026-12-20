@@ -199,14 +199,21 @@ jobs:
 
           def parse(text, exam, src, recs, seen):
               def add(roll, inst, dept, sem, status, gpa, subs):
-                  key = (roll, status, inst, src)
+                  key = (roll, status, inst, src, sem)
                   if key in seen:
                       return
                   seen.add(key)
                   recs.append({"exam": exam, "src": src, "roll": roll, "inst": inst, "dept": dept,
                                "sem": sem, "status": status, "gpa": gpa, "subs": subs})
               n0 = len(recs)
-              for b in re.split(r"Institute:\s*\n", text)[1:]:
+              blocks = []
+              for blk in re.split(r"Institute:\s*\n", text)[1:]:
+                  iname = blk.split("\n")[0].strip()
+                  blk = blk.split("The result is hereby")[0]
+                  secs = re.split(r"(?=\d\.\s*It is to be notified)", blk)[1:] or [blk.split("\n", 1)[-1]]
+                  for part in secs:
+                      blocks.append(iname + "\n" + part)
+                  for b in blocks:
                   inst = b.split("\n")[0].strip()
                   m = re.search(r"in the (\w+) semester", b)
                   sem = m.group(1) if m else ""
@@ -234,7 +241,7 @@ jobs:
                       ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
                       for i, mm in enumerate(ms):
                           end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
-                          subs = re.findall(r"\d{5}\[[TP]\]", buf[mm.start():end])
+                          subs = re.findall(r"\d{5}\[[TP,]+\]", buf[mm.start():end])
                           add(mm.group(1), inst, dept, sem, "fail", "", subs)
 
                   dept, buf = "", ""
