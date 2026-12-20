@@ -214,45 +214,45 @@ jobs:
                   for part in secs:
                       blocks.append(iname + "\n" + part)
                   for b in blocks:
-                  inst = b.split("\n")[0].strip()
-                  m = re.search(r"in the (\w+) semester", b)
-                  sem = m.group(1) if m else ""
-                  idx = b.find("have failed")
-                  passed = (b[:idx] if idx >= 0 else b).split("The result is hereby")[0]
-                  failed = (b[idx:] if idx >= 0 else "").split("The result is hereby")[0]
+                      inst = b.split("\n")[0].strip()
+                      m = re.search(r"in the (\w+) semester", b)
+                      sem = m.group(1) if m else ""
+                      idx = b.find("have failed")
+                      passed = (b[:idx] if idx >= 0 else b).split("The result is hereby")[0]
+                      failed = (b[idx:] if idx >= 0 else "").split("The result is hereby")[0]
 
-                  dept = ""
-                  for line in passed.split("\n"):
-                      s = line.strip()
-                      if re.match(r"^\d{2}-", s) and "(" not in s:
-                          dept = s
-                          continue
-                      for mm in re.finditer(r"\b(\d{6})\s*\(([^)]*)\)", line):
-                          val = mm.group(2)
-                          c = re.search(r"CGPA:\s*([\d.]+)", val)
-                          if c:
-                              g = c.group(1)
+                      dept = ""
+                      for line in passed.split("\n"):
+                          s = line.strip()
+                          if re.match(r"^\d{2}-", s) and "(" not in s:
+                              dept = s
+                              continue
+                          for mm in re.finditer(r"\b(\d{6})\s*\(([^)]*)\)", line):
+                              val = mm.group(2)
+                              c = re.search(r"CGPA:\s*([\d.]+)", val)
+                              if c:
+                                  g = c.group(1)
+                              else:
+                                  n = re.search(r"\d\.\d+", val)
+                                  g = n.group(0) if n else ""
+                              add(mm.group(1), inst, dept, sem, "pass", g, [])
+
+                      def flush(dept, buf):
+                          ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
+                          for i, mm in enumerate(ms):
+                              end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
+                              subs = re.findall(r"\d{5}\[[TP,]+\]", buf[mm.start():end])
+                              add(mm.group(1), inst, dept, sem, "fail", "", subs)
+
+                      dept, buf = "", ""
+                      for line in failed.split("\n"):
+                          s = line.strip()
+                          if re.match(r"^\d{2}-", s) and "(" not in s:
+                              flush(dept, buf)
+                              dept, buf = s, ""
                           else:
-                              n = re.search(r"\d\.\d+", val)
-                              g = n.group(0) if n else ""
-                          add(mm.group(1), inst, dept, sem, "pass", g, [])
-
-                  def flush(dept, buf):
-                      ms = list(re.finditer(r"\b(\d{6})\s*\(", buf))
-                      for i, mm in enumerate(ms):
-                          end = ms[i + 1].start() if i + 1 < len(ms) else len(buf)
-                          subs = re.findall(r"\d{5}\[[TP,]+\]", buf[mm.start():end])
-                          add(mm.group(1), inst, dept, sem, "fail", "", subs)
-
-                  dept, buf = "", ""
-                  for line in failed.split("\n"):
-                      s = line.strip()
-                      if re.match(r"^\d{2}-", s) and "(" not in s:
-                          flush(dept, buf)
-                          dept, buf = s, ""
-                      else:
-                          buf += " " + s
-                  flush(dept, buf)
+                              buf += " " + s
+                      flush(dept, buf)
               return len(recs) - n0
 
           def parse2(pages, exam, src, recs, seen, skip):
