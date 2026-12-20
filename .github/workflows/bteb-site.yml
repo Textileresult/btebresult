@@ -42,7 +42,7 @@ jobs:
           BUDGET = 90 * 60
           MAXTRIES = 5
           RECHECK = 12
-          PARSER_V = 2
+          PARSER_V = 3
           RAW_BUDGET = 250 * 1024 * 1024
           UA = {"User-Agent": "Mozilla/5.0"}
           PAGES = [
@@ -425,7 +425,7 @@ jobs:
                               old_d = json.load(fh)
                       except Exception:
                           old_d = {}
-                      need_re = old_d.get("v", 1) < PARSER_V and any(x[1] == 0 and x[2] > 0 for x in old_d.get("stats", []))
+                      need_re = old_d.get("v", 1) < PARSER_V# and any(x[1] == 0 and x[2] > 0 for x in old_d.get("stats", []))
                       if not need_re and i < RECHECK and old_d.get("expected"):
                           try:
                               lst = gdown.download_folder(url=url, quiet=True, skip_download=True, remaining_ok=True)
