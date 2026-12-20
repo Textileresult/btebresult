@@ -860,10 +860,36 @@ jobs:
             m=s.match(/(\d+)(?:st|nd|rd|th)[ _-]*sem/i)||s.match(/(?:^|[^\d])(\d)(?:st|nd|rd|th)(?:[^a-z]|$)/i);
             var k2=m?+m[1]:0;return k2>8?0:k2;
           }
+          var MONS=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+          function heldKey(x){
+            if(x._k!==undefined)return x._k;
+            var src=x.held||"";
+            if(!src){var hm=(x.exam||"").match(/held\s+in\s+([^)]*)/i);src=hm?hm[1]:""}
+            var key="";
+            if(src){
+              var ys=src.match(/\d{4}/g),yr=0;
+              if(ys)ys.forEach(function(y){if(+y>yr)yr=+y});
+              if(!yr){var tm=(x.exam||"").match(/(20\d\d)/);if(tm)yr=+tm[1]}
+              var mm=0,re=/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/gi,m;
+              while((m=re.exec(src))){mm=MONS.indexOf(m[1].toLowerCase())+1}
+              if(yr)key=String(yr)+(mm<10?"0":"")+mm+"28";
+            }
+            x._k=key;return key;
+          }
+          function sortKey(x){return heldKey(x)||x.dt||""}
           function newer(a,b){
+            var ka=sortKey(a),kb=sortKey(b);
+            if(ka!==kb)return ka<kb?1:-1;
             var da=a.dt||"",db=b.dt||"";
             if(da!==db)return da<db?1:-1;
             return (a.o||0)-(b.o||0);
+          }
+          function ninst(s){return (s||"").toLowerCase().replace(/\bsadar\b/g,"").replace(/[^a-z0-9]/g,"")}
+          function fixSubs(x){
+            if(!x.subs)return;
+            var seen={},out=[];
+            x.subs.forEach(function(z){var y=z.replace("[","(").replace("]",")");if(!seen[y]){seen[y]=1;out.push(y)}});
+            x.subs=out;
           }
           function dkey(x){return [x.status,x.tag||"",x.gpa||"",(x.subs||[]).join(","),x.info||"",x.snip||""].join("|")}
           function uniq(arr){var seen={},out=[];arr.forEach(function(x){var k=dkey(x);if(!seen[k]){seen[k]=1;out.push(x)}});return out}
@@ -887,7 +913,7 @@ jobs:
             if(x.held)meta.push("পরীক্ষা: "+x.held);
             if(meta.length)c.appendChild(mk("small","",meta.join(" | ")));
             if(x.exam)c.appendChild(mk("small","",x.exam));
-            if(x.inst&&x.inst!==hdrInst)c.appendChild(mk("small","",x.inst));
+            if(x.inst&&ninst(x.inst)!==ninst(hdrInst))c.appendChild(mk("small","",x.inst));
             if(x.dept)c.appendChild(mk("small","","বিভাগ: "+x.dept));
             if(x.manual)c.appendChild(mk("small","ocr","ম্যানুয়াল বিজ্ঞপ্তি থেকে নেওয়া, প্রতিষ্ঠানের নাম অসম্পূর্ণ হতে পারে"));
             if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
@@ -908,6 +934,7 @@ jobs:
             return c;
           }
           function renderTech(t,recs){
+            recs.forEach(fixSubs);
             var box=mk("div","tb");
             box.appendChild(mk("h2","th",t.name));
             var normal=[],refs=[],raws=[];
@@ -918,8 +945,9 @@ jobs:
             });
             normal.sort(newer);
             var insts=[],dept="";
+            var ninsts=[];
             normal.forEach(function(x){
-              if(x.inst&&insts.indexOf(x.inst)<0)insts.push(x.inst);
+              if(x.inst&&ninsts.indexOf(ninst(x.inst))<0){ninsts.push(ninst(x.inst));insts.push(x.inst)}
               if(!dept&&x.dept)dept=x.dept;
             });
             var hdr=insts.length?insts[0]:"";
