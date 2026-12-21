@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests gdown pdfplumber pytesseract
+      - run: pip install requests gdown pdfplumber pytesseract pymupdf
       - name: Install OCR (for scanned PDFs)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr || true
       - name: Restore saved data (data branch)
@@ -40,7 +40,7 @@ jobs:
 
           START = time.time()
           BUDGET = 90 * 60
-          MAXTRIES = 5
+          MAXTRIES = 8
           RECHECK = 12
           PARSER_V = 4
           RAW_BUDGET = 250 * 1024 * 1024
@@ -598,12 +598,25 @@ jobs:
                               pages.append(tx_)
                               nts.append(notice_text(p, tx_))
                               p.flush_cache()
-                  except Exception:
-                      print("  PDF পড়া যায়নি:", src)
-                      unread.append(src)
-                      problems.append([src, "PDF খোলা যায়নি", "w"])
-                      problems.append([src, "bytes=%d head=%r" % (os.path.getsize(f), open(f, "rb").read(8)), "w"])
-                      continue
+                  except Exception as e:
+                      err = "bytes=%d | %s" % (os.path.getsize(f), str(e)[:80] or type(e).__name__)
+                      pages = None
+                      try:
+                          try:
+                              import pymupdf as fz
+                          except ImportError:
+                              import fitz as fz
+                          with fz.open(f) as doc:
+                              pages = [pg.get_text() for pg in doc]
+                          nts = list(pages)
+                      except Exception as e2:
+                          err += " | বিকল্প পাঠকও ব্যর্থ: " + str(e2)[:60]
+                      if pages is None:
+                          print("  PDF পড়া যায়নি:", src, err)
+                          unread.append(src)
+                          problems.append([src, "PDF খোলা যায়নি: " + err, "w"])
+                          continue
+                      problems.append([src, "বিকল্প পাঠক দিয়ে পড়া হয়েছে (মূল ত্রুটি: " + err + ")", "i"])
                   need = [i for i, t in enumerate(pages) if len(t.strip()) < 20]
                   ocr_done = False
                   if need:
