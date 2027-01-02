@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTEB Diploma Result</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:16px;background:#f5f6f8;color:#111}
+h1{font-size:20px;margin:0 0 4px}
+#t{font-size:13px;color:#555;margin-bottom:12px}
+select,input{width:100%;box-sizing:border-box;padding:12px;font-size:17px;border:1px solid #bbb;border-radius:8px;margin-bottom:8px;background:#fff}
+.c{background:#fff;border-radius:8px;padding:12px;margin-top:10px;border-left:5px solid #999}
+.pass{border-color:#1a9a3c}.fail{border-color:#d33}.raw{border-color:#e90}.ref{border-color:#36c}
+.sh{margin:18px 0 0;font-size:16px}
+.s{font-weight:bold}
+small{color:#666;display:block;margin-top:4px}
+.ocr{color:#b45500}
+pre{white-space:pre-wrap;font-size:12px;margin:6px 0 0}
+</style></head><body>
+<h1>BTEB ডিপ্লোমা রেজাল্ট</h1>
+<div id="t">লোড হচ্ছে...</div>
+<select id="s"><option value="all">সব বিভাগ</option></select>
+<input id="q" inputmode="numeric" maxlength="6" placeholder="৬ ডিজিটের রোল নম্বর লিখুন">
+<div id="o"></div>
+<p style="margin-top:24px"><a href="report.html">সংগ্রহ রিপোর্ট (কী কী নেওয়া হয়েছে, কোনটা ম্যানুয়ালি দেখতে হবে)</a></p>
+<script>
+var T={techs:[]},C={};
+function mk(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
+function bn(s){return s.replace(/[০-৯]/g,function(d){return "০১২৩৪৫৬৭৮৯".indexOf(d)})}
+function load(p){if(!C[p]){C[p]=fetch(p).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}return C[p]}
+var S=document.getElementById("s"),Q=document.getElementById("q"),O=document.getElementById("o");
+fetch("techs.json").then(function(r){return r.json()}).then(function(d){
+  T=d;
+  d.techs.forEach(function(t){var op=mk("option","",t.name+" ("+t.count+")");op.value=t.slug;S.appendChild(op)});
+  var m="মোট "+d.total+" রেকর্ড | আপডেট: "+d.updated;
+  if(d.pending>0)m+=" | "+d.pending+"টি ফোল্ডার বাকি, পরের রানে আসবে";
+  if(d.failed&&d.failed.length)m+=" | "+d.failed.length+"টি ডাউনলোড ব্যর্থ";
+  if(d.problems>0)m+=" | "+d.problems+"টি আইটেম ম্যানুয়ালি দেখতে হবে";
+  document.getElementById("t").textContent=m;
+});
+function search(){
+  var v=bn(Q.value.trim());O.textContent="";
+  if(!/^\d{6}$/.test(v))return;
+  O.textContent="খুঁজছি...";
+  var sel=S.value,p=v.slice(0,3),jobs=[];
+  T.techs.filter(function(t){return sel==="all"||t.slug===sel}).forEach(function(t){
+    if(t.prefixes.indexOf(p)>=0)jobs.push(load("d/"+t.slug+"/"+p+".json").then(function(a){return {t:t,recs:a||[]}}));
+  });
+  Promise.all(jobs).then(function(rs){
+    if(bn(Q.value.trim())!==v)return;
+    O.textContent="";var found=false;
+    var SEM=["","১ম","২য়","৩য়","৪র্থ","৫ম","৬ষ্ঠ","৭ম","৮ম"];
+    function semNum(x){
+      var m=(x.sem||"").match(/\d+/);if(m)return +m[0];
+      var s=x.src||"";
+      m=s.match(/(\d+)(?:st|nd|rd|th)[ _-]*sem/i)||s.match(/(?:^|[^\d])(\d)(?:st|nd|rd|th)(?:[^a-z]|$)/i);
+      return m?+m[1]:0;
+    }
+    var groups={},order=[];
+    rs.forEach(function(r){
+      r.recs.forEach(function(x){
+        if(x.roll!==v)return;found=true;
+        var k=[x.status,x.gpa||"",(x.subs||[]).join(","),x.inst||"",x.dept||"",x.sem||"",x.info||"",x.snip||""].join("|");
+        var o=x.o===undefined?9999:x.o;
+        if(!groups[k]){groups[k]={x:x,t:r.t,src:[],o:o};order.push(k)}
+        if(o<groups[k].o)groups[k].o=o;
+        groups[k].src.push(x.exam+" | "+x.src+(x.page?" | পৃষ্ঠা "+x.page:""));
+      });
+    });
+    function makeCard(g){
+      var x=g.x,c;
+      if(x.status==="raw"){
+        c=mk("div","c raw");
+        c.appendChild(mk("div","s","PDF-এর লেখা থেকে পাওয়া ("+g.t.name+")"));
+        c.appendChild(mk("pre","",x.snip));
+      }else if(x.status==="ref"){
+        c=mk("div","c ref");
+        c.appendChild(mk("div","s","রেফার্ড/ফেল বিষয়"+(x.subs&&x.subs.length?": "+x.subs.join(", "):"")));
+        if(x.info)c.appendChild(mk("small","","PDF-এর তথ্য: "+x.info));
+        c.appendChild(mk("small","",g.t.name));
+      }else{
+        c=mk("div","c "+x.status);
+        c.appendChild(mk("div","s",x.status==="pass"?"পাস, GPA "+x.gpa:"ফেল: "+x.subs.join(", ")));
+        if(x.inst)c.appendChild(mk("div","",x.inst));
+        c.appendChild(mk("small","",g.t.name+(x.dept?" | "+x.dept:"")));
+      }
+      c.appendChild(mk("small","",g.src[0]));
+      if(g.src.length>1){
+        var d=mk("details");
+        d.appendChild(mk("summary","","একই ফল আরও "+(g.src.length-1)+"টি ফাইলে আছে"));
+        g.src.slice(1).forEach(function(z){d.appendChild(mk("small","",z))});
+        c.appendChild(d);
+      }
+      if(x.ocr)c.appendChild(mk("small","ocr","⚠ এই ফাইলের কিছু পাতা OCR করা, রোল/ফলাফল ভুল থাকতে পারে - মূল ফাইলে মিলিয়ে নিন"));
+      return c;
+    }
+    var bySem={};
+    order.forEach(function(k){
+      var g=groups[k];var n=g.x.status==="raw"?-1:semNum(g.x);if(n>8)n=0;
+      (bySem[n]=bySem[n]||[]).push(g);
+    });
+    var rank=function(n){return n>0?n:(n===0?50:60)};
+    Object.keys(bySem).map(Number).sort(function(a,b){return rank(a)-rank(b)}).forEach(function(n){
+      var arr=bySem[n].sort(function(a,b){return a.o-b.o});
+      O.appendChild(mk("h3","sh",n>0?SEM[n]+" সেমিস্টার":(n===0?"সেমিস্টার জানা নেই":"PDF-এর লেখা থেকে পাওয়া (ফরম্যাট চেনা যায়নি)")));
+      O.appendChild(makeCard(arr[0]));
+      if(arr.length>1){
+        var dd=mk("details");
+        dd.appendChild(mk("summary","","আরও "+(arr.length-1)+"টি ফল/পরীক্ষা (আগের বা সংশোধিত)"));
+        arr.slice(1).forEach(function(g){dd.appendChild(makeCard(g))});
+        O.appendChild(dd);
+      }
+    });
+    if(!found){
+      O.textContent="পাওয়া যায়নি";
+      if(T.problems>0){
+        var a=mk("a","","রিপোর্ট দেখুন: "+T.problems+"টি ফাইল/লিংকে সমস্যা আছে, রোলটা ওখানে থাকতে পারে");
+        a.href="report.html";
+        O.appendChild(mk("br"));O.appendChild(a);
+      }
+    }
+  });
+}
+Q.addEventListener("input",search);
+S.addEventListener("change",search);
+</script></body></html>
